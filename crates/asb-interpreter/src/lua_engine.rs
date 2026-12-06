@@ -173,6 +173,27 @@ pub trait EngineCallbacks: Send + Sync {
         Vec::new()
     }
 
+    /// Observe a synchronous Lua `e:tag(...)` layer-state event so subsequent
+    /// `var system="get_layer_info"` calls in the same Lua invocation observe
+    /// newly created/modified/deleted/renamed layers before `tag_queue` drains.
+    fn observe_sync_layer_event(&self, _event: &crate::event::Event) {}
+
+    /// Clear pending synchronous Lua layer preview events once `tag_queue`
+    /// begins draining or Lua execution is reset.
+    fn clear_sync_layer_events(&self) {}
+
+    /// Return `(asset_key, png_candidate, exact_candidate)` entries for any
+    /// uncached texture assets needed to supply `width`/`height` for a
+    /// resumable `var system="get_layer_info"` query.
+    fn missing_layer_info_assets(&self, _id: Option<&str>) -> Vec<(String, String, String)> {
+        Vec::new()
+    }
+
+    /// Cache a texture fetched during a resumable `get_layer_info` query.
+    fn cache_layer_info_asset(&self, _key: &str, _bytes: &[u8]) -> bool {
+        false
+    }
+
     /// 枚举宿主可用字体族（`var system="get_font"`）。参数对应 monospace /
     /// vertical 过滤。默认空列表（非 Windows 行为）。
     fn get_font_list(&self, _monospace: bool, _vertical: bool) -> Vec<String> {
@@ -286,6 +307,23 @@ pub trait EngineCallbacks: Send + Sync {
         Err(unsupported_emote())
     }
 
+    /// Resolves a model name to a logical Host IO path.
+    fn resolve_emote_model_path(&self, _path: &str) -> crate::Result<String> {
+        Err(unsupported_emote())
+    }
+
+    /// Installs an embedded-texture PSB already loaded by the Host.
+    fn create_emote_layer_from_bytes(
+        &self,
+        _id: &str,
+        _file: &str,
+        _bytes: Vec<u8>,
+        _width: u32,
+        _height: u32,
+    ) -> crate::Result<bool> {
+        Err(unsupported_emote())
+    }
+
     /// Resolves the requested E-Mote layer and returns its actual slot selector.
     fn get_emote_layer(&self, _id: &str, _next: bool) -> Option<bool> {
         None
@@ -300,6 +338,36 @@ pub trait EngineCallbacks: Send + Sync {
     ) -> crate::Result<()> {
         Err(unsupported_emote())
     }
+}
+
+/// Read the Latin-1 `tEXt` entries returned by `loadPngComments`.
+pub fn parse_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
+    let mut comments = HashMap::new();
+    let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return comments;
+    };
+    while let Some(header) = chunks.get(..8) {
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some((payload, rest)) = chunks[8..].split_at_checked(size) else {
+            break;
+        };
+        let Some(next) = rest.get(4..) else {
+            break;
+        };
+        match &header[4..] {
+            b"tEXt" => {
+                if let Some(separator) = payload.iter().position(|&byte| byte == 0) {
+                    let key = payload[..separator].iter().copied().map(char::from).collect();
+                    let value = payload[separator + 1..].iter().copied().map(char::from).collect();
+                    comments.insert(key, value);
+                }
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        chunks = next;
+    }
+    comments
 }
 
 /// 默认的引擎回调实现（所有方法为空操作）
@@ -353,6 +421,7 @@ impl EngineCallbacks for DefaultEngineCallbacks {
 
 /// 共享的引擎上下文
 pub struct EngineContext {
+    pub(crate) environment: crate::host_time::SharedEnvironment,
     /// Logical host ticks, independent of whether a frame is rendered.
     pub(crate) frame_number: u64,
     pub callbacks: Box<dyn EngineCallbacks + Send + Sync>,
@@ -401,6 +470,9 @@ pub struct EngineContext {
     /// 当前脚本等待原因表（getScriptWaitReason 的数据源）。键按文档：
     /// time / textTween / textClearTween / sound / video；无等待时为 None。
     pub wait_reason_info: Option<HashMap<String, String>>,
+    /// Whether synchronous `e:tag(...)` layer preview events have been reported
+    /// to callbacks and must be cleared once `tag_queue` begins draining.
+    pub(crate) has_sync_layer_preview: bool,
 }
 
 /// 文件读取器：给定虚拟路径返回原始字节。与
@@ -409,10 +481,12 @@ pub struct EngineContext {
 pub type FileReader = Arc<dyn Fn(&str) -> crate::error::Result<Vec<u8>> + Send + Sync>;
 
 pub(crate) const MESSAGE_LAYER_STATE_PREAPPLIED: &str = "__art3m1s_message_layer_state_preapplied";
+pub(crate) const LITERAL_TAG_PARAMS_KEY: &str = "__art3m1s_literal_params";
 
 impl EngineContext {
     pub fn new(callbacks: Box<dyn EngineCallbacks + Send + Sync>) -> Self {
         Self {
+            environment: Arc::new(Mutex::new(crate::host_time::ScriptEnvironment::default())),
             frame_number: 0,
             callbacks,
             tag_queue: Vec::new(),
@@ -428,6 +502,7 @@ impl EngineContext {
             pending_stack_override: None,
             scripts_view: HashMap::new(),
             wait_reason_info: None,
+            has_sync_layer_preview: false,
         }
     }
 }
@@ -456,6 +531,10 @@ pub struct EmoteLayerApi {
 }
 
 impl EmoteLayerApi {
+    pub(crate) fn new(ctx: Arc<Mutex<EngineContext>>, id: String, next: bool) -> Self {
+        Self { ctx, id, next }
+    }
+
     fn command(&self, command: EmoteLayerCommand) -> LuaResult<()> {
         let ctx = self.ctx.lock().unwrap();
         ctx.callbacks
@@ -560,7 +639,7 @@ impl UserData for EngineApi {
         });
 
         // e:tag{"lyc", id="0", file="bg"}
-        methods.add_method("tag", |_lua, this, args: mlua::MultiValue| {
+        methods.add_method("tag", |lua, this, args: mlua::MultiValue| {
             if let Some(Value::Table(t)) = args.into_iter().next() {
                 let tag_name: String = t.get(1).unwrap_or_default();
                 let mut params = HashMap::new();
@@ -626,7 +705,8 @@ impl UserData for EngineApi {
                                 Some(raw) => crate::expression::ExpressionEvaluator::new(&store)
                                     .resolve_param_str(raw)
                                     .map_err(mlua::Error::external)?,
-                                None => crate::tags::next_anonymous_message_layer_id(),
+                                None => crate::tags::next_anonymous_message_layer_id(&store)
+                                    .map_err(mlua::Error::external)?,
                             };
                             let stack = params
                                 .get("stack")
@@ -638,6 +718,39 @@ impl UserData for EngineApi {
                             store.pop_message_layer();
                         }
                         params.insert(MESSAGE_LAYER_STATE_PREAPPLIED.to_string(), "1".to_string());
+                    } else if matches!(
+                        tag_name.as_str(),
+                        "lyc"
+                            | "lyc2"
+                            | "lydel"
+                            | "lyprop"
+                            | "lyrename"
+                            | "lytween"
+                            | "lytweendel"
+                            | "tweenset"
+                            | "/tweenset"
+                            | "anime"
+                    ) {
+                        let events = if let Some(vars) = &ctx.variables {
+                            let mut store = vars.lock().unwrap();
+                            crate::tags::preview_sync_layer_events(
+                                &tag_name, &params, &mut store, lua,
+                            )
+                        } else {
+                            let mut empty = crate::variable::VariableStore::new();
+                            crate::tags::preview_sync_layer_events(
+                                &tag_name, &params, &mut empty, lua,
+                            )
+                        };
+                        if !events.is_empty() {
+                            for event in &events {
+                                ctx.callbacks.observe_sync_layer_event(event);
+                            }
+                            ctx.has_sync_layer_preview = true;
+                        }
+                    }
+                    if tag_name == "print" {
+                        params.insert(LITERAL_TAG_PARAMS_KEY.to_string(), "1".to_string());
                     }
                     let insert_at = ctx.immediate_tag_count.min(ctx.tag_queue.len());
                     ctx.tag_queue.insert(insert_at, (tag_name, params));
@@ -755,10 +868,17 @@ impl UserData for EngineApi {
         });
 
         // e:random()
-        methods.add_method("random", |_lua, _this, _: ()| Ok(rand_i64()));
+        methods.add_method("random", |_lua, this, _: ()| {
+            let environment = this.ctx.lock().unwrap().environment.clone();
+            let value = environment.lock().unwrap().random();
+            Ok((value >> 33) as i64)
+        });
 
         // e:now()
-        methods.add_method("now", |_lua, _this, _: ()| Ok(now_millis()));
+        methods.add_method("now", |_lua, this, _: ()| {
+            let environment = this.ctx.lock().unwrap().environment.clone();
+            Ok(environment.lock().unwrap().monotonic_ms())
+        });
         methods.add_method("getFrameNumber", |_lua, this, _: ()| {
             Ok(this.ctx.lock().unwrap().frame_number)
         });
@@ -1026,6 +1146,9 @@ impl UserData for EngineApi {
                         cmd.set("line", 0)?;
                         let parameter = lua.create_table()?;
                         for (k, v) in params {
+                            if k.starts_with("__art3m1s_") {
+                                continue;
+                            }
                             parameter.set(k.as_str(), v.as_str())?;
                         }
                         cmd.set("parameter", parameter)?;
@@ -1391,14 +1514,6 @@ impl UserData for EngineApi {
     }
 }
 
-/// 当前时间（毫秒）
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// 把 surface 键参数转成字符串。boot 里 bind/unbindSurface 传入的多为路径字符串，
 /// 也可能是数值索引；其它类型暂转为空串（stub 阶段不区分具体 surface）。
 fn lua_value_to_key(v: &mlua::Value) -> String {
@@ -1562,26 +1677,6 @@ fn apply_system_var_query_inner(
     }
 }
 
-/// 随机整数（非负 31 位），对应 Artemis 的 `e:random()`。
-///
-/// 注意：游戏脚本里清一色是 `e:random() % N + 1` 的整数取模用法（见
-/// sysvo/macro/user/config 等），因此必须返回**整数**而非 [0,1) 浮点，
-/// 否则 `% N` 会得到小数、`tbl[小数]` 取到 nil，触发
-/// "attempt to get length of field '?'" 之类崩溃。
-fn rand_i64() -> i64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    // 用毫秒时间播种一次，之后靠原子计数推进，保证同毫秒内连续调用也不同。
-    let prev = STATE.load(Ordering::Relaxed);
-    let seed = if prev == 0 { now_millis() as u64 } else { prev };
-    let x = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    STATE.store(x, Ordering::Relaxed);
-    // 取高位做 31 位非负整数
-    ((x >> 33) & 0x7fff_ffff) as i64
-}
-
 /// 初始化 Lua 环境，注入 engine 对象
 pub fn init_lua_engine_api(lua: &Lua, ctx: Arc<Mutex<EngineContext>>) -> LuaResult<()> {
     let engine = EngineApi::new(ctx);
@@ -1596,6 +1691,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct EmoteProbe {
         created: Arc<Mutex<Vec<(String, Vec<String>, u32, u32)>>>,
+        loaded: Arc<Mutex<Vec<(String, String, Vec<u8>, u32, u32)>>>,
         commands: Arc<Mutex<Vec<(String, bool, EmoteLayerCommand)>>>,
     }
 
@@ -1660,6 +1756,25 @@ mod tests {
 
         fn get_emote_layer(&self, id: &str, _next: bool) -> Option<bool> {
             (id == "1.0").then_some(false)
+        }
+
+        fn resolve_emote_model_path(&self, path: &str) -> crate::Result<String> {
+            Ok(format!("image/{path}"))
+        }
+
+        fn create_emote_layer_from_bytes(
+            &self,
+            id: &str,
+            path: &str,
+            bytes: Vec<u8>,
+            width: u32,
+            height: u32,
+        ) -> crate::Result<bool> {
+            self.loaded
+                .lock()
+                .unwrap()
+                .push((id.into(), path.into(), bytes, width, height));
+            Ok(true)
         }
 
         fn command_emote_layer(
@@ -2050,6 +2165,71 @@ mod tests {
             EmoteLayerCommand::SetVariable { ref label, value, .. }
                 if label == "face_talk" && (value - 0.5).abs() < f32::EPSILON
         ));
+    }
+
+    #[test]
+    fn emote_userdata_installs_the_model_once_after_host_read() {
+        use crate::io_continuation::{IoFailure, IoProgress, IoRequest, IoResponse, IoTask};
+
+        let mut interpreter = crate::Interpreter::default();
+        let probe = EmoteProbe::default();
+        interpreter.set_engine_callbacks(Box::new(probe.clone()));
+        interpreter.enable_resumable_io().unwrap();
+        let mut task = IoTask::compile(interpreter.lua(), br#"
+            local ok = pcall(function()
+                __engine:createEmoteLayer{id='first', files={'missing.psb'}, width=4, height=8}
+            end)
+            assert(not ok)
+            attempts = (attempts or 0) + 1
+            local layer = __engine:createEmoteLayer{id='second', files={'model.psb'}, width=4, height=8}
+            layer:pass()
+        "#, "emote").unwrap();
+        assert_eq!(task.step(None).unwrap(), IoProgress::Waiting);
+        assert_eq!(
+            task.pending_request(),
+            Some(&IoRequest::Read {
+                path: "image/missing.psb".into()
+            })
+        );
+        assert_eq!(
+            task.step(Some(IoResponse::Failed {
+                kind: IoFailure::NotFound,
+                message: "missing".into()
+            }))
+            .unwrap(),
+            IoProgress::Waiting
+        );
+        assert_eq!(
+            task.pending_request(),
+            Some(&IoRequest::Read {
+                path: "image/model.psb".into()
+            })
+        );
+        assert_eq!(task.step(None).unwrap(), IoProgress::Waiting);
+        assert!(probe.loaded.lock().unwrap().is_empty());
+        assert_eq!(
+            task.step(Some(IoResponse::Read(vec![0, 1, 2]))).unwrap(),
+            IoProgress::Completed
+        );
+        assert_eq!(
+            *probe.loaded.lock().unwrap(),
+            [(
+                "second".into(),
+                "image/model.psb".into(),
+                vec![0, 1, 2],
+                4,
+                8
+            )]
+        );
+        assert_eq!(
+            *probe.commands.lock().unwrap(),
+            [("second".into(), true, EmoteLayerCommand::Pass)]
+        );
+        assert!(probe.created.lock().unwrap().is_empty());
+        assert_eq!(
+            interpreter.lua().globals().get::<u32>("attempts").unwrap(),
+            1
+        );
     }
 
     /// 记录 shell / 剪贴板 / 日志过滤回调调用的探针。

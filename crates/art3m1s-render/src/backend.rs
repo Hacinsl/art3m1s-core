@@ -178,6 +178,20 @@ pub trait GpuBackend: TextureProvider {
     }
 
     fn render(&mut self, frame: &DrawList) -> RenderRegion;
+
+    fn render_projected(
+        &mut self,
+        _triangles: &[crate::host::ProjectedTriangle],
+        _presentation: bool,
+    ) -> Result<RenderRegion, String> {
+        Err("projected triangles are unsupported by this GPU backend".into())
+    }
+
+    /// Draw a complete scene over the specified background in the active target.
+    fn render_with_clear_color(&mut self, frame: &DrawList, color: [f32; 4]) -> RenderRegion {
+        self.clear(color);
+        self.render(frame)
+    }
     fn render_damage(&mut self, frame: &DrawList, damage: [f32; 4]) -> RenderRegion;
     fn render_damage_visualized(&mut self, frame: &DrawList, damage: [f32; 4]) -> RenderRegion;
     fn render_visualized(&mut self, frame: &DrawList) -> RenderRegion;
@@ -249,6 +263,8 @@ pub trait GpuBackend: TextureProvider {
 
     fn set_native_surface(&mut self, surface: NativeSurface) -> Result<(), String>;
     fn clear_native_surface(&mut self);
+    /// Presents the scene. Backends may expand the logical damage rectangle
+    /// for filters that sample neighboring pixels.
     fn present(&mut self, damage: Option<[f32; 4]>) -> Result<(), String>;
 
     fn register_hlsl_shader(
@@ -256,6 +272,16 @@ pub trait GpuBackend: TextureProvider {
         name: &str,
         source: &[u8],
     ) -> Result<ShaderId, ShaderCompileError>;
+    fn register_glsl_shader(
+        &mut self,
+        name: &str,
+        _source: &[u8],
+    ) -> Result<ShaderId, ShaderCompileError> {
+        Err(ShaderCompileError::new(
+            name,
+            "GLSL effects are unsupported by this backend",
+        ))
+    }
     fn replace_hlsl_shader(
         &mut self,
         name: &str,

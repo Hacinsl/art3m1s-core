@@ -94,6 +94,8 @@ pub struct GlyphTextRenderer {
     next_font_generation: u64,
     fonts: HashMap<String, (FontArc, u64)>,
     atlases: Vec<Atlas>,
+    atlas_limit: usize,
+    raster_scale: u32,
     cache: HashMap<(u64, u16, u32), (usize, u32, u32, u32, u32)>,
     /// atlas 里的纯白小块（link type=0 hover 强调的白色方形板用），惰性分配
     white_patch: Option<(usize, u32, u32)>,
@@ -399,6 +401,10 @@ pub(crate) fn layout_glyphs(
 
 impl GlyphTextRenderer {
     pub fn new() -> Self {
+        Self::with_atlas_density(usize::MAX, 1)
+    }
+
+    pub(crate) fn with_atlas_density(atlas_limit: usize, raster_scale: u32) -> Self {
         Self {
             state: FontState::new(),
             font: None,
@@ -406,6 +412,8 @@ impl GlyphTextRenderer {
             next_font_generation: 0,
             fonts: HashMap::new(),
             atlases: vec![Atlas::new(0)],
+            atlas_limit,
+            raster_scale,
             cache: HashMap::new(),
             white_patch: None,
         }
@@ -421,20 +429,31 @@ impl GlyphTextRenderer {
         Ok(())
     }
 
-    fn alloc_atlas_region(&mut self, w: u32, h: u32) -> (usize, u32, u32) {
+    pub(crate) fn cache_font(&mut self, face: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let font = FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+        self.next_font_generation = self.next_font_generation.wrapping_add(1);
+        self.fonts
+            .insert(face.to_owned(), (font, self.next_font_generation));
+        Ok(())
+    }
+
+    fn alloc_atlas_region(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         for (index, atlas) in self.atlases.iter_mut().enumerate() {
             if let Some((x, y)) = atlas.alloc(w, h) {
-                return (index, x, y);
+                return Some((index, x, y));
             }
         }
         let index = self.atlases.len();
+        if index >= self.atlas_limit {
+            return None;
+        }
         let mut atlas = Atlas::new(index);
         let (x, y) = atlas
             .alloc(w, h)
             .expect("单个字形尺寸已在分配 atlas 前校验");
         self.atlases.push(atlas);
         crate::core_info!("[text] 字形 atlas 已扩展至 {} 页", self.atlases.len());
-        (index, x, y)
+        Some((index, x, y))
     }
 
     /// 光栅化单个字符（按字号 `sz`），写入 atlas 并返回字形信息。
@@ -444,29 +463,74 @@ impl GlyphTextRenderer {
     fn rasterize_glyph(&mut self, c: char, sz: f32) -> Option<GlyphInfo> {
         let sf = scaled(&self.font, PxScale::from(sz))?;
         let glyph_id = sf.glyph_id(c);
-        let q = sf.outline_glyph(glyph_id.with_scale(sz))?;
+        let advance_x = sf.h_advance(glyph_id);
+        let Some(q) = sf.outline_glyph(glyph_id.with_scale(sz)) else {
+            // Non-control whitespace glyphs (ASCII space, full-width U+3000,
+            // NBSP, etc.) have no vector outline in `ab_glyph`, so
+            // `outline_glyph` returns `None` even though the font defines a
+            // horizontal advance. Preserve their advance without allocating an
+            // atlas slot or emitting a quad.
+            if c.is_whitespace() && !c.is_control() && advance_x > 0.0 {
+                return Some(GlyphInfo {
+                    character: c.to_string(),
+                    texture_id: TextureId(0),
+                    atlas_x: 0.0,
+                    atlas_y: 0.0,
+                    atlas_w: 0.0,
+                    atlas_h: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                    advance_x,
+                });
+            }
+            return None;
+        };
         let b = q.px_bounds();
         let w = b.width().ceil() as u32;
         let h = b.height().ceil() as u32;
         let offset_y = sf.ascent() + b.min.y;
-        let advance_x = sf.h_advance(glyph_id.with_scale(sz).id);
         let (page, ax, ay, aw, ah) = if w > 0 && h > 0 && w < ATLAS_SZ && h < ATLAS_SZ {
-            let k = (self.font_generation, glyph_id.0, sz.to_bits());
-            if let Some(cached) = self.cache.get(&k).copied() {
+            let key = (self.font_generation, glyph_id.0, sz.to_bits());
+            if let Some(cached) = self.cache.get(&key).copied() {
                 cached
             } else {
-                let (page, x, y) = self.alloc_atlas_region(w + 1, h + 1);
-                let mut g = vec![0u8; (w * h) as usize];
-                q.draw(|px, py, v| {
-                    let ix = py as usize * w as usize + px as usize;
-                    if ix < g.len() {
-                        g[ix] = (v * 255.0) as u8;
+                let mut raster = None;
+                let scale = self.raster_scale;
+                if scale > 1
+                    && w * scale < ATLAS_SZ
+                    && h * scale < ATLAS_SZ
+                    && let Some(outline) = sf.outline_glyph(glyph_id.with_scale(sz * scale as f32))
+                {
+                    raster = Some((outline, scale));
+                }
+                let region = raster
+                    .as_ref()
+                    .and_then(|(_, scale)| self.alloc_atlas_region(w * scale + 1, h * scale + 1));
+                let (outline, scale, (page, x, y)) = match (raster, region) {
+                    (Some((outline, scale)), Some(region)) => (outline, scale, region),
+                    _ => (q, 1, self.alloc_atlas_region(w + 1, h + 1)?),
+                };
+                let (aw, ah) = (w * scale, h * scale);
+                let min = outline.px_bounds().min;
+                let dx = (min.x - b.min.x * scale as f32).round() as i32;
+                let dy = (min.y - b.min.y * scale as f32).round() as i32;
+                let mut rgba = vec![0u8; (aw * ah * 4) as usize];
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel[..3].fill(255);
+                }
+                outline.draw(|px, py, coverage| {
+                    let px = px as i32 + dx;
+                    let py = py as i32 + dy;
+                    if (0..aw as i32).contains(&px) && (0..ah as i32).contains(&py) {
+                        rgba[((py as u32 * aw + px as u32) * 4 + 3) as usize] =
+                            (coverage * 255.0) as u8;
                     }
                 });
-                let rgba: Vec<u8> = g.iter().flat_map(|&a| [255u8, 255, 255, a]).collect();
-                self.atlases[page].write(x, y, w, h, &rgba);
-                let cached = (page, x, y, w, h);
-                self.cache.insert(k, cached);
+                self.atlases[page].write(x, y, aw, ah, &rgba);
+                let cached = (page, x, y, aw, ah);
+                self.cache.insert(key, cached);
                 cached
             }
         } else {
@@ -493,7 +557,7 @@ impl GlyphTextRenderer {
         if let Some(p) = self.white_patch {
             return Some(p);
         }
-        let (page, x, y) = self.alloc_atlas_region(4, 4);
+        let (page, x, y) = self.alloc_atlas_region(4, 4)?;
         self.atlases[page].write(x, y, 4, 4, &[255u8; 4 * 4 * 4]);
         // 取内缩 1px 的中心点，避免采样到邻近字形
         let p = (page, x + 1, y + 1);
@@ -533,12 +597,8 @@ impl TextRenderer for GlyphTextRenderer {
     }
 
     fn set_named_font_bytes(&mut self, face: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let font = FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
-        self.next_font_generation = self.next_font_generation.wrapping_add(1);
-        self.font_generation = self.next_font_generation;
-        self.font = Some(font.clone());
-        self.fonts
-            .insert(face.to_string(), (font, self.font_generation));
+        self.cache_font(face, bytes)?;
+        self.select_cached_font(face);
         Ok(())
     }
 
@@ -1158,7 +1218,7 @@ impl TextRenderer for GlyphTextRenderer {
                     let clip = ClipRect {
                         uv_offset: [g.atlas_x / ATLAS_SZ as f32, g.atlas_y / ATLAS_SZ as f32],
                         uv_scale: [g.atlas_w / ATLAS_SZ as f32, g.atlas_h / ATLAS_SZ as f32],
-                        quad_size: [g.atlas_w, g.atlas_h],
+                        quad_size: [g.width, g.height],
                     };
 
                     // 带 scetween 动画偏移的位置
@@ -1287,7 +1347,7 @@ impl TextRenderer for GlyphTextRenderer {
                         clip: ClipRect {
                             uv_offset: [g.atlas_x / ATLAS_SZ as f32, g.atlas_y / ATLAS_SZ as f32],
                             uv_scale: [g.atlas_w / ATLAS_SZ as f32, g.atlas_h / ATLAS_SZ as f32],
-                            quad_size: [g.atlas_w, g.atlas_h],
+                            quad_size: [g.width, g.height],
                         },
                         clip_bounds: None,
                         shader: None,
@@ -1655,7 +1715,7 @@ mod tests {
         renderer.atlases[0].rows.push((0, ATLAS_SZ));
         renderer.atlases[0].cur.push(ATLAS_SZ);
 
-        let (page, x, y) = renderer.alloc_atlas_region(4, 4);
+        let (page, x, y) = renderer.alloc_atlas_region(4, 4).unwrap();
 
         assert_eq!((page, x, y), (1, 0, 0));
         assert_eq!(
@@ -2565,6 +2625,77 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn rasterize_glyph_preserves_whitespace_advance_without_atlas_quad() {
+        fn put16(data: &mut [u8], at: usize, value: u16) {
+            data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        // Synthetic TTF with glyph 1='A', glyph 2='B' (filled rects), and
+        // glyph 3=' ' (empty outline with positive advance = 500/1000 em).
+        let mut head = vec![0; 54];
+        head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[12..16].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+        put16(&mut head, 18, 1000);
+        let mut hhea = vec![0; 36];
+        hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut hhea, 4, 800);
+        put16(&mut hhea, 6, (-200i16) as u16);
+        put16(&mut hhea, 34, 4);
+        let mut cmap = vec![0; 12 + 262];
+        put16(&mut cmap, 2, 1);
+        put16(&mut cmap, 6, 3);
+        cmap[11] = 12;
+        put16(&mut cmap, 14, 262);
+        cmap[18 + b'A' as usize] = 1;
+        cmap[18 + b'B' as usize] = 2;
+        cmap[18 + b' ' as usize] = 3;
+        let rect_glyph = [
+            0, 1, 0, 0, 0, 0, 1, 244, 2, 188, 0, 3, 0, 0, 0x31, 0x21, 0x11, 0x21, 1, 244, 254, 12,
+            2, 188,
+        ];
+        let mut hmtx = [2, 188, 0, 0].repeat(3);
+        hmtx.extend_from_slice(&[1, 244, 0, 0]); // glyph 3 (' ') advance = 500
+        let tables = [
+            (*b"cmap", cmap),
+            (*b"glyf", rect_glyph.repeat(2)),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", vec![0, 0, 0, 0, 0, 12, 0, 24, 0, 24]),
+            (*b"maxp", vec![0, 0, 0x50, 0, 0, 4]),
+        ];
+        let mut font = vec![0; 12 + 16 * tables.len()];
+        font[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        put16(&mut font, 4, tables.len() as u16);
+        for (index, (name, table)) in tables.into_iter().enumerate() {
+            let at = 12 + 16 * index;
+            let offset = (font.len() as u32).to_be_bytes();
+            font[at..at + 4].copy_from_slice(&name);
+            font[at + 8..at + 12].copy_from_slice(&offset);
+            font[at + 12..at + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            font.extend_from_slice(&table);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+
+        let mut r = GlyphTextRenderer::new();
+        r.set_font(&font).unwrap();
+        r.push_text("A B", false);
+        let layer = r
+            .font_state()
+            .layers
+            .get(super::DEFAULT_MESSAGE_LAYER)
+            .unwrap();
+        assert_eq!(layer.text_buffer.len(), 3);
+        assert_eq!(layer.text_buffer[0].character, "A");
+        assert_eq!(layer.text_buffer[1].character, " ");
+        assert_eq!(layer.text_buffer[2].character, "B");
+        assert!(layer.text_buffer[1].advance_x > 0.0);
+        assert_eq!(layer.text_buffer[1].atlas_w, 0.0);
+        assert_eq!(layer.text_buffer[1].width, 0.0);
+        let laid = layout_glyphs(&layer.text_buffer, 500.0, &TextLayoutConfig::default(), &[]);
+        assert!(laid[2].x > laid[0].x + layer.text_buffer[0].advance_x);
     }
 }
 

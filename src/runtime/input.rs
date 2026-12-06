@@ -4,6 +4,7 @@ use super::callbacks::{
 };
 use super::{CoreRuntime, InlineEventFrame};
 use crate::compositor::Compositor;
+use crate::script_handler::{event_dispatch_layers, layer_filter_params};
 use std::collections::{HashMap, HashSet};
 
 impl CoreRuntime {
@@ -749,41 +750,6 @@ fn has_drag_handler(compositor: &Compositor, layer_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Artemis dispatches an overlapping pointer event to the top handler first.
-/// That handler's `penetration=1` allows dispatch to continue to the next
-/// lower handler; the chain stops at the first non-penetrating handler.
-/// A penetrating chain runs from bottom to top.
-fn event_dispatch_layers(
-    compositor: &Compositor,
-    hit_layers: &[String],
-    event_type: &str,
-) -> Vec<String> {
-    // hit_test_all includes layers that are interactive for *some* pointer
-    // event. A full-screen drag/rollover mask may therefore be above a button
-    // while having no click handler of its own. Build the chain only from
-    // enabled handlers for this event, then let each upper handler decide
-    // whether dispatch may continue below it. The lyevent documentation says
-    // `penetration=1` executes handlers on layers *below that handler*; it is
-    // not an opt-in bit belonging to the lower layer.
-    let handlers = hit_layers
-        .iter()
-        .filter_map(|id| {
-            let handler = compositor.scene().get(id)?.event_handlers.get(event_type)?;
-            handler.enabled.then(|| (id.clone(), handler.penetration))
-        })
-        .collect::<Vec<_>>();
-
-    let mut layers = Vec::new();
-    for (id, penetration) in handlers {
-        layers.push(id);
-        if !penetration {
-            break;
-        }
-    }
-    layers.reverse();
-    layers
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::callbacks::{
@@ -1509,54 +1475,7 @@ mod tests {
     }
 }
 
-pub(super) fn enqueue_handler_tags(
-    interpreter: &asb_interpreter::Interpreter,
-    handler_tag: Option<&str>,
-    file: Option<&str>,
-    label: Option<&str>,
-    call: bool,
-    params: &HashMap<String, String>,
-    runtime_params: &[(&str, &str)],
-) -> bool {
-    // A target is optional only when *both* fields carry the sentinel.  Keep
-    // a non-sentinel counterpart intact: `[call file="0" label="foo"]` is a
-    // legitimate same-script call, while `[call file="foo" label="0"]`
-    // remains an explicit (and therefore diagnosable) script target.
-    let file = file.filter(|value| !value.is_empty());
-    let label = label.filter(|value| !value.is_empty());
-    let target_unset = file.map(|value| value == "0").unwrap_or(true)
-        && label.map(|value| value == "0").unwrap_or(true);
-    let (file, label) = if target_unset {
-        (None, None)
-    } else {
-        (file, label)
-    };
-    let ctx = interpreter.engine_context();
-    let mut queue = ctx.lock().unwrap();
-    let mut queued = false;
-    if let Some(tag) = handler_tag {
-        let mut p = params.clone();
-        for (k, v) in runtime_params {
-            p.insert(k.to_string(), v.to_string());
-        }
-        queue.tag_queue.push((tag.to_string(), p));
-        queued = true;
-    }
-    if file.is_some() || label.is_some() {
-        let mut p = HashMap::new();
-        if let Some(f) = file {
-            p.insert("file".to_string(), f.to_string());
-        }
-        if let Some(l) = label {
-            p.insert("label".to_string(), l.to_string());
-        }
-        queue
-            .tag_queue
-            .push((if call { "call" } else { "jump" }.to_string(), p));
-        queued = true;
-    }
-    queued
-}
+pub(super) use crate::script_handler::enqueue_handler_tags;
 
 /// 把一个已命中的处理器排队并给出派发结论。
 ///
@@ -1643,37 +1562,10 @@ fn enqueue_layer_handler(
     if !h.enabled {
         return HandlerDispatch::default();
     }
-    let fallback_filter_params;
-    let filter_params = if h.filter_params.is_empty() {
-        fallback_filter_params = {
-            let mut params = h.params.clone();
-            params.insert("id".to_string(), layer_id.to_string());
-            params.insert("type".to_string(), event_type.to_string());
-            if let Some(value) = &h.file {
-                params.insert("file".to_string(), value.clone());
-            }
-            if let Some(value) = &h.label {
-                params.insert("label".to_string(), value.clone());
-            }
-            if let Some(value) = &h.handler {
-                params.insert("handler".to_string(), value.clone());
-            }
-            if h.call {
-                params.insert("call".to_string(), "1".to_string());
-            }
-            if h.penetration {
-                params.insert("penetration".to_string(), "1".to_string());
-            }
-            params
-        };
-        &fallback_filter_params
-    } else {
-        &h.filter_params
-    };
     dispatch_handler(
         interpreter,
         "lyevent",
-        filter_params,
+        &layer_filter_params(h, layer_id, event_type),
         h.handler.as_deref(),
         h.file.as_deref(),
         h.label.as_deref(),

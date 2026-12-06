@@ -1,4 +1,4 @@
-//! 事件归约：把解释器的 [`Event`] 流应用到合成器状态上。
+//! 事件归约：把解释器的 [`Event`](asb_interpreter::Event) 流应用到合成器状态上。
 //!
 //! [`Compositor`] 持有一棵 [`Scene`] 和一个合成器时钟。它消费解释器在 `run` 过程
 //! 中通过回调发出的 `Event`，把与画面相关的变体（图层增删改、缓动、转场）落到
@@ -12,6 +12,7 @@ use crate::compositor::events::{CompositorEvent, IntoCompositorEvent};
 use crate::compositor::lyedit::{self, LayerEditQueue, LayerEditRequest};
 use crate::compositor::scene::{LayerEventHandler, Scene};
 use crate::render_pipeline::draw::TextureProvider;
+#[cfg(feature = "legacy")]
 use crate::render_pipeline::transition::{self, TransitionState};
 use asb_interpreter::event::LayerEvent;
 use std::cell::RefCell;
@@ -95,6 +96,7 @@ pub struct Compositor {
     /// 自上次 `poll_tween_events` 以来产生待处理的缓动完成事件。
     pub(super) pending_tween_events: Vec<TweenHandler>,
     /// `[trans]` 转场状态（交叉淡化等）。
+    #[cfg(feature = "legacy")]
     pub(crate) trans_state: RefCell<Option<TransitionState>>,
     /// `[anime]` 帧动画状态，按图层 ID 索引。
     pub(super) anime_states: HashMap<String, AnimeState>,
@@ -138,6 +140,7 @@ impl Default for Compositor {
             stage_scale: 1.0,
             input_handlers: HashMap::new(),
             pending_tween_events: Vec::new(),
+            #[cfg(feature = "legacy")]
             trans_state: RefCell::new(None),
             anime_states: HashMap::new(),
             tween_set_pending: None,
@@ -181,6 +184,30 @@ impl Compositor {
             })
             .collect();
         scene
+    }
+
+    #[cfg(any(test, not(feature = "legacy"), feature = "host-abi-v2"))]
+    pub(crate) fn snapshot_for_host(&self) -> Scene {
+        let mut scene = self.scene_snapshot_with_animations();
+        scene.host_clock_ms = Some(self.clock_ms);
+        scene
+    }
+
+    #[cfg(any(test, not(feature = "legacy"), feature = "host-abi-v2"))]
+    pub(crate) fn restore_host_snapshot(&mut self, mut scene: Scene) {
+        self.reset_for_load();
+        if let Some(clock_ms) = scene.host_clock_ms.take() {
+            self.clock_ms = clock_ms;
+        }
+        let max_set = scene
+            .all_layers()
+            .flat_map(|layer| &layer.tweens)
+            .filter_map(|tween| tween.set_id)
+            .max();
+        if let Some(max_set) = max_set {
+            self.next_tween_set_id = self.next_tween_set_id.max(max_set + 1);
+        }
+        self.restore_scene(scene);
     }
 
     /// Refresh the CPU-only projection used by synchronous script queries.
@@ -232,7 +259,8 @@ impl Compositor {
     pub fn reset_for_load(&mut self) {
         self.scene.replace_with(Scene::new());
         self.pending_tween_events.clear();
-        *self.trans_state.borrow_mut() = None;
+        #[cfg(feature = "legacy")]
+        transition::clear(&self.trans_state);
         self.anime_states.clear();
         self.tween_set_pending = None;
         self.layer_edits.borrow_mut().clear();
@@ -253,6 +281,11 @@ impl Compositor {
 
     pub fn clock_ms(&self) -> u64 {
         self.clock_ms
+    }
+
+    #[cfg(any(test, not(feature = "legacy"), feature = "host-abi-v2"))]
+    pub(crate) fn collecting_tweens(&self) -> bool {
+        self.tween_set_pending.is_some()
     }
 
     /// 设置舞台缩放因子（HiDPI scale）。宿主在窗口初始化/缩放变化时调用。
@@ -319,6 +352,7 @@ impl Compositor {
                 .any(|layer| !layer.tweens.is_empty());
         self.clock_ms = self.clock_ms.saturating_add(delta_ms);
 
+        #[cfg(feature = "legacy")]
         transition::clear_finished(&self.trans_state, self.clock_ms);
         anim::gc_finished_tweens(
             &mut self.scene,
@@ -353,6 +387,7 @@ impl Compositor {
     /// 用户输入请求跳过进行中的转场（`[trans]` input 参数语义）。
     /// `in_skip_mode` = 引擎当前是否处于跳过状态（input=2 用）。
     /// 返回是否真的清除了转场。
+    #[cfg(feature = "legacy")]
     pub fn skip_transition_by_input(&self, in_skip_mode: bool) -> bool {
         transition::skip_by_input(&self.trans_state, in_skip_mode)
     }
@@ -806,6 +841,7 @@ impl Compositor {
                 },
             ),
             // ── 转场 ──
+            #[cfg(feature = "legacy")]
             CompositorEvent::Trans {
                 trans_type,
                 time,
@@ -826,9 +862,12 @@ impl Compositor {
                 );
             }
             // ── Flip 即刻提交 ──
+            #[cfg(feature = "legacy")]
             CompositorEvent::Flip => {
                 transition::clear(&self.trans_state);
             }
+            #[cfg(not(feature = "legacy"))]
+            CompositorEvent::Trans { .. } | CompositorEvent::Flip => {}
         }
     }
 
@@ -836,6 +875,16 @@ impl Compositor {
         match event {
             LayerEvent::Create { id, file } => {
                 self.scene.create(id, Some(file.clone()));
+                if let Some(layer) = self.scene.get_mut(id) {
+                    // [lyc] gives a rebuilt image default placement and visibility.
+                    let props = &mut layer.props;
+                    props.left = None;
+                    props.top = None;
+                    props.x_scale = None;
+                    props.y_scale = None;
+                    props.alpha = None;
+                    props.visible = None;
+                }
             }
             LayerEvent::Create2 { id, file, alpha } => {
                 self.scene.create(id, Some(file.clone()));
@@ -993,6 +1042,34 @@ mod tests {
 
         c.apply_event(&Event::Layer(LayerEvent::Delete { id: "1".into() }));
         assert!(c.scene().is_empty());
+    }
+
+    #[test]
+    fn lyc_rebuilds_a_hidden_layer_with_default_placement() {
+        let mut c = Compositor::new();
+        let mut provider = MockProvider::new();
+        c.apply_event(&create("1", "picture"));
+        c.apply_event(&Event::Layer(LayerEvent::SetProperties {
+            id: "1".into(),
+            properties: HashMap::from([
+                ("left".into(), "40".into()),
+                ("top".into(), "30".into()),
+                ("xscale".into(), "200".into()),
+                ("yscale".into(), "250".into()),
+                ("alpha".into(), "128".into()),
+                ("visible".into(), "0".into()),
+            ]),
+        }));
+        let hidden = crate::render_pipeline::RenderPipeline::new(&c).build(&mut provider);
+        assert!(hidden.commands.is_empty());
+
+        c.apply_event(&create("1", "picture"));
+        let rebuilt = crate::render_pipeline::RenderPipeline::new(&c).build(&mut provider);
+        let [command] = rebuilt.commands.as_slice() else {
+            panic!("recreated layer did not draw");
+        };
+        assert_eq!(command.transform, glam::Affine2::IDENTITY);
+        assert_eq!(command.opacity, 1.0);
     }
 
     #[test]
@@ -1873,6 +1950,7 @@ mod tests {
         assert_eq!(c.scene().get("91").unwrap().props.visible, Some(true));
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn skip_transition_by_input_clears_active_transition() {
         let mut c = Compositor::new();

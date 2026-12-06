@@ -9,7 +9,7 @@
 //! - 标签系统和参数解析
 //! - 变量系统（普通变量、全局变量、临时变量、系统变量）
 //! - 表达式求值（算术、逻辑、比较运算）
-//! - Lua 脚本集成（通过 `mlua`）
+//! - Luau 脚本执行与 Artemis Lua 兼容层（通过 `mlua`）
 //! - 可扩展的标签处理器系统
 //! - 事件回调机制
 //! - 存档/读档支持
@@ -49,7 +49,9 @@
 pub mod error;
 pub mod event;
 pub mod expression;
+pub mod host_time;
 pub mod interpreter;
+pub mod io_continuation;
 pub mod lua_engine;
 pub mod luau_polyfill;
 pub mod r#macro;
@@ -64,6 +66,7 @@ pub use event::{
     ScriptFileLoader, ScriptLoader, SystemUiAction, TransitionEvent, WaitReason,
 };
 pub use expression::ExpressionEvaluator;
+pub use host_time::HostTime;
 pub use interpreter::{CallFrame, ExecutionResult, Interpreter, InterpreterConfig};
 pub use lua_engine::{
     DefaultEngineCallbacks, EmoteLayerApi, EmoteLayerCommand, EngineApi, EngineCallbacks,

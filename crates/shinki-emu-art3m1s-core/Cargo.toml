@@ -43,6 +43,6 @@ shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreK
 
 [package.metadata.shinki]
 upstream = "https://github.com/Alphaly2K/art3m1s-core"
-upstream_revision = "ad90a62cb192b119b7cf8589aa7f87a94bd747c8"
+upstream_revision = "6a12864cc8387e4b98e09017a9697ec239c386d8"
 license_notice = "THIRD_PARTY_NOTICES.md"
 modifications = "MODIFICATIONS.md"

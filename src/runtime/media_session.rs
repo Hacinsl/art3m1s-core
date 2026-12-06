@@ -229,6 +229,7 @@ impl VideoPlayback {
 }
 
 pub struct RuntimeMediaSession {
+    host: crate::host::HostSession,
     enabled: bool,
     fullscreen: Option<VideoPlayback>,
     layers: HashMap<String, VideoPlayback>,
@@ -237,9 +238,16 @@ pub struct RuntimeMediaSession {
     temporary_audio: Vec<PathBuf>,
 }
 
-impl Default for RuntimeMediaSession {
-    fn default() -> Self {
+impl Drop for RuntimeMediaSession {
+    fn drop(&mut self) {
+        self.invalidate_audio();
+    }
+}
+
+impl RuntimeMediaSession {
+    pub fn new(host: crate::host::HostSession) -> Self {
         Self {
+            host,
             enabled: false,
             fullscreen: None,
             layers: HashMap::new(),

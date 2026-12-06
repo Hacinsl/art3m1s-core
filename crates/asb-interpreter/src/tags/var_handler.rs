@@ -4,6 +4,7 @@
 
 use crate::error::Result;
 use crate::expression::ExpressionEvaluator;
+use crate::host_time::{DateTimeParts, fallback_unix_time};
 use crate::variable::{Value, VariableStore};
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -32,9 +33,8 @@ pub struct SoundInfoSnapshot {
 /// 宿主查询钩子集合。
 ///
 /// `var system=file_exists/file_crc/file_update_time/get_sound_info` 的真实
-/// 数据来自宿主（包文件系统/存档目录/音频状态）。标签路径的
-/// [`ExecutionContext`](super::ExecutionContext) 不携带 EngineCallbacks，
-/// 因此这里提供进程级钩子注册点；未安装钩子时各命令保持原有的保守回退。
+/// 数据来自宿主（包文件系统/存档目录/音频状态）。通过解释器安装的钩子归该实例所有，
+/// 不参与存档序列化。
 pub struct HostQueryHooks {
     /// (文件路径, save 参数是否为 1) -> 是否存在。宿主负责 magic path/存档路径解析。
     pub file_exists: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
@@ -55,15 +55,27 @@ pub struct HostQueryHooks {
     pub message_layer_metrics: Box<dyn Fn() -> (f32, f32, f32) + Send + Sync>,
 }
 
+impl std::fmt::Debug for HostQueryHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostQueryHooks").finish_non_exhaustive()
+    }
+}
+
 static HOST_QUERY_HOOKS: RwLock<Option<HostQueryHooks>> = RwLock::new(None);
 
-/// 安装（或替换）宿主查询钩子。宿主重建 runtime 后重新安装即可覆盖旧钩子。
+/// 旧调用者的进程默认查询钩子。实例查询使用 `Interpreter::set_host_query_hooks`。
 pub fn set_host_query_hooks(hooks: HostQueryHooks) {
     *HOST_QUERY_HOOKS.write().unwrap() = Some(hooks);
 }
 
 /// 在钩子（若已安装）上执行查询。
-fn with_host_hooks<R>(f: impl FnOnce(&HostQueryHooks) -> R) -> Option<R> {
+fn with_host_hooks<R>(
+    variables: &VariableStore,
+    f: impl FnOnce(&HostQueryHooks) -> R,
+) -> Option<R> {
+    if let Some(hooks) = variables.host_query_hooks() {
+        return Some(f(&hooks));
+    }
     HOST_QUERY_HOOKS.read().unwrap().as_ref().map(f)
 }
 
@@ -212,14 +224,14 @@ pub fn execute_var_system(
                 .unwrap_or(i64::MAX);
 
             let result = if max > min {
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as i64)
-                    .unwrap_or(0);
-                let range = (max - min + 1) as u64;
-                let rand_val =
-                    ((seed.wrapping_mul(6364136223846793005).wrapping_add(1)) as u64) % range;
-                min + rand_val as i64
+                let value = if let Some(environment) = &variables.environment {
+                    environment.lock().unwrap().random()
+                } else {
+                    let seed = fallback_unix_time().as_nanos() as u64;
+                    seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+                };
+                let range = (i128::from(max) - i128::from(min) + 1) as u128;
+                (i128::from(min) + (u128::from(value) % range) as i128) as i64
             } else {
                 min
             };
@@ -315,7 +327,11 @@ pub fn execute_var_system(
 
         "date" => {
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
-            let now = local_datetime();
+            let now = if let Some(time) = variables.host_time() {
+                DateTimeParts::from_unix(time.local_unix_seconds(time.utc_unix_ms))
+            } else {
+                DateTimeParts::from_local_unix(fallback_unix_time().as_secs() as i64)
+            };
             variables.set(&format!("{}.year", name), Value::Int(now.year));
             variables.set(&format!("{}.month", name), Value::Int(now.month));
             variables.set(&format!("{}.day", name), Value::Int(now.day));
@@ -326,10 +342,10 @@ pub fn execute_var_system(
 
         "unixtime" => {
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            let ts = variables
+                .host_time()
+                .map(|time| time.utc_unix_ms.div_euclid(1000))
+                .unwrap_or_else(|| fallback_unix_time().as_secs() as i64);
             variables.set(name, Value::Int(ts));
         }
 
@@ -381,11 +397,19 @@ pub fn execute_var_system(
             // .exe 文件直接假装存在（引擎不会真正读取 exe，只是游戏的启动检查）
             let exists = if file.to_ascii_lowercase().ends_with(".exe") {
                 true
-            } else if let Some(exists) = with_host_hooks(|h| (h.file_exists)(&file, save)) {
-                // 宿主钩子可查包文件/magic path/存档目录，优先于本地文件系统
+            } else if let Some(exists) =
+                with_host_hooks(variables, |h| (h.file_exists)(&file, save))
+            {
                 exists
             } else {
-                std::path::Path::new(&file).exists()
+                #[cfg(feature = "filesystem-fallback")]
+                {
+                    std::path::Path::new(&file).exists()
+                }
+                #[cfg(not(feature = "filesystem-fallback"))]
+                {
+                    false
+                }
             };
             variables.set(name, Value::Bool(exists));
         }
@@ -470,7 +494,7 @@ pub fn execute_var_system(
         // 有 id：该 SE 的 playing/gain/pan；id 不存在时仅 name.playing=0。
         "get_sound_info" => {
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
-            let Some(snapshot) = with_host_hooks(|h| (h.sound_info)()) else {
+            let Some(snapshot) = with_host_hooks(variables, |h| (h.sound_info)()) else {
                 // 无宿主钩子：保持旧的保守回退（脚本读到"什么都没在放"）
                 variables.set(name, Value::Int(0));
                 return Ok(());
@@ -486,7 +510,7 @@ pub fn execute_var_system(
         // 历史总页数（文档 var/get_backlog_size.md）：name = 页数。
         "get_backlog_size" => {
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
-            let size = with_host_hooks(|h| (h.backlog_size)()).unwrap_or(0);
+            let size = with_host_hooks(variables, |h| (h.backlog_size)()).unwrap_or(0);
             variables.set(name, Value::Int(size as i64));
         }
 
@@ -501,7 +525,7 @@ pub fn execute_var_system(
                 .unwrap_or(0)
                 .max(0) as usize;
             let allfont = param_is_on(params.get("allfont"));
-            let tags = with_host_hooks(|h| (h.backlog_tags)(page, allfont)).flatten();
+            let tags = with_host_hooks(variables, |h| (h.backlog_tags)(page, allfont)).flatten();
             set_pseudo_array(name, tags.as_deref(), variables);
         }
 
@@ -511,7 +535,7 @@ pub fn execute_var_system(
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
             let id = params.get("id").map(|s| s.as_str()).unwrap_or("");
             let allfont = param_is_on(params.get("allfont"));
-            let tags = with_host_hooks(|h| (h.message_tags)(id, allfont)).flatten();
+            let tags = with_host_hooks(variables, |h| (h.message_tags)(id, allfont)).flatten();
             set_pseudo_array(name, tags.as_deref(), variables);
         }
 
@@ -520,7 +544,8 @@ pub fn execute_var_system(
         "get_message_layer_width" | "get_message_layer_height" | "get_message_layer_line_width" => {
             let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
             let (width, height, line_width) =
-                with_host_hooks(|h| (h.message_layer_metrics)()).unwrap_or((0.0, 0.0, 0.0));
+                with_host_hooks(variables, |h| (h.message_layer_metrics)())
+                    .unwrap_or((0.0, 0.0, 0.0));
             let value = match system {
                 "get_message_layer_width" => width,
                 "get_message_layer_height" => height,
@@ -569,7 +594,7 @@ pub fn execute_var_system(
                 // zerox=1 添加 0x 前缀；caps=1 十六进制大写（缺省小写）
                 let zerox = params.get("zerox").map(|s| s.as_str()) == Some("1");
                 let caps = params.get("caps").map(|s| s.as_str()) == Some("1");
-                let crc = with_host_hooks(|h| (h.file_crc32)(&file))
+                let crc = with_host_hooks(variables, |h| (h.file_crc32)(&file))
                     .flatten()
                     .map(|crc| format_crc32(crc, zerox, caps))
                     // 无钩子或读不到文件：保持旧行为返回空串
@@ -677,7 +702,7 @@ pub fn execute_var_system(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("yyyy/MM/dd hh:mm:ss");
             let noexist = params.get("noexist").map(|s| s.as_str()).unwrap_or("");
-            let value = with_host_hooks(|h| (h.file_update_time)(&file))
+            let value = with_host_hooks(variables, |h| (h.file_update_time)(&file))
                 .flatten()
                 .map(|components| format_update_time(&components, format))
                 .unwrap_or_else(|| noexist.to_string());
@@ -741,7 +766,7 @@ fn apply_sound_info(
 }
 
 /// 格式化 CRC32：8 位十六进制，zerox 加 0x 前缀，caps 大写。
-fn format_crc32(crc: u32, zerox: bool, caps: bool) -> String {
+pub(crate) fn format_crc32(crc: u32, zerox: bool, caps: bool) -> String {
     let hex = if caps {
         format!("{crc:08X}")
     } else {
@@ -754,7 +779,7 @@ fn format_crc32(crc: u32, zerox: bool, caps: bool) -> String {
 ///
 /// 模式：yyyy=四位年、yy=年末两位、MM/dd/hh/mm/ss=补零两位、M/d/h/m/s=不补零；
 /// 其余字符原样输出。较长模式优先匹配（yyyy 先于 yy，MM 先于 M）。
-fn format_update_time(c: &[i64; 6], format: &str) -> String {
+pub(crate) fn format_update_time(c: &[i64; 6], format: &str) -> String {
     let [year, month, day, hour, minute, second] = *c;
     let mut out = String::with_capacity(format.len() + 8);
     let chars: Vec<char> = format.chars().collect();
@@ -1032,76 +1057,6 @@ fn convert_encoding_impl(source: &str, from: &str, to: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DateTimeParts {
-    year: i64,
-    month: i64,
-    day: i64,
-    hour: i64,
-    minute: i64,
-    second: i64,
-}
-
-fn local_datetime() -> DateTimeParts {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    local_datetime_from_unix(seconds).unwrap_or_else(|| utc_datetime_from_unix(seconds))
-}
-
-#[cfg(unix)]
-fn local_datetime_from_unix(seconds: i64) -> Option<DateTimeParts> {
-    let raw = seconds as libc::time_t;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    let ptr = unsafe { libc::localtime_r(&raw, tm.as_mut_ptr()) };
-    if ptr.is_null() {
-        return None;
-    }
-    let tm = unsafe { tm.assume_init() };
-    Some(DateTimeParts {
-        year: i64::from(tm.tm_year) + 1900,
-        month: i64::from(tm.tm_mon) + 1,
-        day: i64::from(tm.tm_mday),
-        hour: i64::from(tm.tm_hour),
-        minute: i64::from(tm.tm_min),
-        second: i64::from(tm.tm_sec),
-    })
-}
-
-#[cfg(not(unix))]
-fn local_datetime_from_unix(_seconds: i64) -> Option<DateTimeParts> {
-    None
-}
-
-fn utc_datetime_from_unix(seconds: i64) -> DateTimeParts {
-    let days = seconds.div_euclid(86_400);
-    let secs_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    DateTimeParts {
-        year,
-        month,
-        day,
-        hour: secs_of_day / 3600,
-        minute: secs_of_day % 3600 / 60,
-        second: secs_of_day % 60,
-    }
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if month <= 2 { 1 } else { 0 };
-    (year, month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,7 +1154,7 @@ mod tests {
     #[test]
     fn backlog_var_systems_read_installed_hooks() {
         // 装一个返回固定历史的钩子，验证三个 backlog var system 落值。
-        set_host_query_hooks(HostQueryHooks {
+        let hooks = || HostQueryHooks {
             file_exists: Box::new(|_, _| false),
             file_crc32: Box::new(|_| None),
             file_update_time: Box::new(|_| None),
@@ -1219,10 +1174,11 @@ mod tests {
                 (id == "adv01").then(|| vec!["[print data=\"cur\"]".to_string()])
             }),
             message_layer_metrics: Box::new(|| (320.0, 48.0, 120.0)),
-        });
+        };
 
         let run = |params: &[(&str, &str)]| {
             let mut vars = VariableStore::new();
+            vars.set_host_query_hooks(hooks());
             let map: HashMap<String, String> = params
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1276,9 +1232,6 @@ mod tests {
         assert_eq!(h.get("t.h").and_then(Value::as_float), Some(48.0));
         let lw = run(&[("system", "get_message_layer_line_width"), ("name", "t.lw")]);
         assert_eq!(lw.get("t.lw").and_then(Value::as_float), Some(120.0));
-
-        // 清理进程级钩子，避免污染其它测试。
-        *HOST_QUERY_HOOKS.write().unwrap() = None;
     }
 
     #[test]
@@ -1515,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn test_var_system_date_uses_current_clock() {
+    fn test_var_system_date_respects_clock_configuration() {
         let mut vars = VariableStore::new();
         let params = HashMap::from([("name".to_string(), "now".to_string())]);
         let resolved = HashMap::new();
@@ -1525,14 +1478,19 @@ mod tests {
         let year = vars.get("now.year").and_then(Value::as_int).unwrap_or(0);
         let month = vars.get("now.month").and_then(Value::as_int).unwrap_or(0);
         let day = vars.get("now.day").and_then(Value::as_int).unwrap_or(0);
-        assert!(year >= 2026, "date year should come from current clock");
-        assert!((1..=12).contains(&month));
-        assert!((1..=31).contains(&day));
+        #[cfg(feature = "system-clock")]
+        {
+            assert!(year >= 2026, "date year should come from current clock");
+            assert!((1..=12).contains(&month));
+            assert!((1..=31).contains(&day));
+        }
+        #[cfg(not(feature = "system-clock"))]
+        assert_eq!((year, month, day), (1970, 1, 1));
     }
 
     #[test]
     fn utc_datetime_from_unix_splits_epoch() {
-        let epoch = utc_datetime_from_unix(0);
+        let epoch = DateTimeParts::from_unix(0);
         assert_eq!(epoch.year, 1970);
         assert_eq!(epoch.month, 1);
         assert_eq!(epoch.day, 1);

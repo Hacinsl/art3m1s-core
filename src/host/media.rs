@@ -8,7 +8,34 @@
 //! decoded layer frames enter core through the native frame-upload FFI.
 
 use serde::Serialize;
-use serde_json::json;
+
+pub(crate) fn ab_loop_file(file: &str) -> Option<String> {
+    let (stem, ext) = match file.rfind('.') {
+        Some(dot) if !file[dot..].contains('/') && !file[dot..].contains('\\') => {
+            (&file[..dot], &file[dot..])
+        }
+        _ => (file, ""),
+    };
+    stem.strip_suffix("_a").map(|base| format!("{base}_b{ext}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStatus {
+    Started,
+    Ended,
+    Failed,
+    Cancelled,
+}
+
+/// A decoded layer frame, in top-down, tightly packed straight RGBA8.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoFrame<'a> {
+    pub playback_id: u64,
+    pub frame_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMediaCommandKind {
@@ -53,17 +80,6 @@ impl HostMediaCommandKind {
             Self::VideoAudioStopAll => "video_audio_stop_all",
         }
     }
-}
-
-pub fn emit<T: Serialize>(kind: HostMediaCommandKind, payload: T) {
-    let payload = serde_json::to_value(payload).unwrap_or_else(|e| {
-        crate::core_warn!(
-            "[host-media] {} payload 序列化失败，降级为空对象: {e}",
-            kind.as_str()
-        );
-        json!({})
-    });
-    crate::ffi::emit_media_command(kind.as_str(), payload);
 }
 
 #[derive(Debug, Serialize)]

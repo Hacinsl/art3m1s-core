@@ -39,6 +39,8 @@ use std::collections::HashMap;
 pub enum TagResult {
     /// 继续下一条指令
     Continue,
+    /// The current Lua call is suspended on a Host IO request.
+    HostIoPending,
     /// 跳转到指定行
     Jump(usize),
     /// 跨脚本跳转，不压入返回地址
@@ -484,6 +486,49 @@ impl TagRegistry {
     }
 }
 
+/// Resolve a synchronous Lua `e:tag(...)` layer-state command into compositor
+/// events so subsequent `var system="get_layer_info"` queries inside the same
+/// Lua invocation immediately observe the updated layer tree.
+pub(crate) fn preview_sync_layer_events(
+    tag_name: &str,
+    params: &HashMap<String, String>,
+    variables: &mut VariableStore,
+    lua: &Lua,
+) -> Vec<Event> {
+    let handler: &dyn TagHandler = match tag_name {
+        "lyc" => &LycHandler,
+        "lyc2" => &Lyc2Handler,
+        "lydel" => &LydelHandler,
+        "lyprop" => &LypropHandler,
+        "lyrename" => &LyrenameHandler,
+        "lytween" => &LytweenHandler,
+        "lytweendel" => &LytweendelHandler,
+        "tweenset" => &TweensetHandler,
+        "/tweenset" => &TweensetEndHandler,
+        "anime" => &AnimeHandler,
+        _ => return Vec::new(),
+    };
+    let instruction = Instruction {
+        tag: tag_name.to_string(),
+        params: params.clone(),
+        line: 0,
+    };
+    let get_script = |_: &str| None;
+    let mut ctx = ExecutionContext {
+        variables,
+        lua,
+        current_script: "",
+        current_line: 0,
+        instruction: &instruction,
+        get_script: &get_script,
+    };
+    match handler.execute(&mut ctx) {
+        Ok(TagResult::Emit(event)) => vec![event],
+        Ok(TagResult::EmitMany(events)) => events,
+        _ => Vec::new(),
+    }
+}
+
 // ── 控制流标签 ──────────────────────────────────────────────────
 
 /// [jump] 跳转标签
@@ -570,6 +615,7 @@ struct StopHandler;
 impl TagHandler for StopHandler {
     fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
         let reason = ctx.instruction.get("0").map(String::from);
+        #[cfg(feature = "console-diagnostics")]
         if std::env::var("ASB_TRACE_STOP").is_ok() {
             eprintln!("[STOP] reason={:?} line={}", reason, ctx.instruction.line);
         }
@@ -731,6 +777,7 @@ struct ExitHandler;
 
 impl TagHandler for ExitHandler {
     fn execute(&self, _ctx: &mut ExecutionContext<'_>) -> Result<TagResult> {
+        #[cfg(feature = "console-diagnostics")]
         println!("Exit called");
         Ok(TagResult::Emit(Event::Exit))
     }

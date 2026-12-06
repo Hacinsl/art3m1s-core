@@ -559,7 +559,7 @@ pub enum Event {
     },
     /// 立即反映图层变更 [flip]
     Flip,
-    /// 注册图层 HLSL shader [lyshader]
+    /// 注册图层着色器 [lyshader]
     ShaderLoad { id: String, file: String },
     /// 截图 [takess]
     TakeScreenshot,
@@ -682,11 +682,17 @@ pub enum WaitReason {
         /// 视频图层 ID
         id: String,
     },
+    /// A Host scenario is waiting for fullscreen video to stop.
+    FullscreenVideo,
+    /// A Host scenario is waiting for a scene transition to finish.
+    SceneTransition,
     /// 等待场景文本 Tween 完成 [wait scenario="1|2"]
     ScenarioTween {
         /// 1=等待场景文本出现的 Tween 完成，2=等待场景文本隐藏的 Tween 完成
         mode: i32,
     },
+    /// A Host scenario is waiting for these layers' property tweens to finish.
+    LayerTweens { layers: Vec<String> },
 }
 
 /// 加载遮罩操作

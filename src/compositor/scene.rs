@@ -41,12 +41,12 @@ pub struct Layer {
     pub tweens: Vec<Tween>,
     /// 直接子节点的完整 ID，按插入顺序保存以保证稳定的绘制次序。
     pub children: Vec<String>,
-    /// [lyevent] 注册的事件处理器，按事件类型（click/rollover/rollout/...）索引。
+    /// `[lyevent]` 注册的事件处理器，按事件类型（click/rollover/rollout/...）索引。
     /// 引擎只负责命中后把对应处理器交还解释器执行，不解释其内容。
     pub event_handlers: HashMap<String, LayerEventHandler>,
 }
 
-/// 一个 [lyevent] 注册的图层事件处理器。
+/// 一个 `[lyevent]` 注册的图层事件处理器。
 ///
 /// 完全对应 Artemis `lyevent` 标签语义：命中后引擎执行 `handler` 标签（若有），
 /// 并跳转/调用到 `(file, label)`（若有），其余参数原样透传。引擎不认识其中任何
@@ -151,6 +151,8 @@ pub struct Scene {
     /// `start_ms`; the compositor rebases it to its current clock on restore.
     #[serde(default)]
     pub(crate) anime_states: HashMap<String, crate::compositor::anim::AnimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_clock_ms: Option<u64>,
 }
 
 impl Scene {
@@ -160,6 +162,36 @@ impl Scene {
 
     pub fn replace_with(&mut self, other: Scene) {
         *self = other;
+    }
+
+    #[cfg(any(test, not(feature = "legacy"), feature = "host-abi-v2"))]
+    pub(crate) fn valid_host_snapshot(&self) -> bool {
+        let mut linked = std::collections::HashSet::new();
+        for root in &self.roots {
+            if parent_id(root).is_some() || !self.nodes.contains_key(root) || !linked.insert(root) {
+                return false;
+            }
+        }
+        for (id, layer) in &self.nodes {
+            if id != &layer.id
+                || id.bytes().filter(|&byte| byte == b'.').count() > 128
+                || layer
+                    .tweens
+                    .iter()
+                    .any(|tween| tween.set_id.is_some_and(|id| id > u64::from(u32::MAX)))
+            {
+                return false;
+            }
+            for child in &layer.children {
+                if parent_id(child) != Some(id.as_str())
+                    || !self.nodes.contains_key(child)
+                    || !linked.insert(child)
+                {
+                    return false;
+                }
+            }
+        }
+        linked.len() == self.nodes.len()
     }
 
     pub fn get(&self, id: &str) -> Option<&Layer> {
@@ -299,6 +331,19 @@ impl Scene {
     /// 遍历场景中所有图层节点。
     pub fn all_layers(&self) -> impl Iterator<Item = &Layer> {
         self.nodes.values()
+    }
+
+    #[cfg(any(test, not(feature = "legacy"), feature = "host-abi-v2"))]
+    pub(crate) fn strip_video_bindings(&mut self) {
+        for layer in self.nodes.values_mut() {
+            if layer
+                .file
+                .as_deref()
+                .is_some_and(crate::video_layer::is_video_layer_texture_name)
+            {
+                layer.file = None;
+            }
+        }
     }
 
     /// 收集当前场景中所有图层引用的纹理文件名称。

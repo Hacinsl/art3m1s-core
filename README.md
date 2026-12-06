@@ -13,27 +13,11 @@ Host 负责。
 
 当前版本为 **0.4.0**，对应生产宿主 Art3m1s **1.3.0**。
 
-## ShinkiEMU 适配
-
-`crates/shinki-emu-art3m1s-core` 是独立的 ShinkiEMU C ABI v3 入口，复用本仓原生
-Artemis runtime，交付 `shinki_emu_art3m1s_core.dll` 和 `shinki_emu_query`。
-从 ShinkiEMU 根目录运行：
-
-```sh
-cargo xtask build --target x86_64-pc-windows-msvc --core art3m1s-core --release
-```
-
-适配 crate 的 `build.rs` 写入 `OUT_DIR/core-build.json`，记录 ABI、目标、profile 和
-许可输入，Cargo 编译真实 cdylib。依赖固定 ShinkiEMU
-`cb8d9dd22d7d0ab129085b324c94d6dc81fa19e3`；原生前置条件、来源和许可见
-[MODIFICATIONS](crates/shinki-emu-art3m1s-core/MODIFICATIONS.md) 与
-[THIRD_PARTY_NOTICES](crates/shinki-emu-art3m1s-core/THIRD_PARTY_NOTICES.md)。
-
 ## 功能
 
 - 多引擎 runtime 边界：`Art3m1sApiV1`、`Art3m1sRfvpApiV1` 和可选的
   `Art3m1sKrkrApiV1` 各自版本化，不互相复用引擎对象语义
-- ASB/AST/IET 脚本解释与 Lua 桥接（所有平台统一使用 Luau，内置 Artemis Lua 兼容层）
+- ASB/AST/IET 脚本解释与 Lua 桥接（所有平台统一使用 Luau）
 - 图层树、变换、混合、转场、动画与命中测试；Artemis HLSL shader 子集
 - 共享 GPU 后端：Apple 默认原生 Metal（可选 MetalFX Spatial），GL/ANGLE 为参考路径，
   Vulkan 为实验路径；RFVP/KRKR adapter 不直接依赖具体图形 API
@@ -48,27 +32,26 @@ cargo xtask build --target x86_64-pc-windows-msvc --core art3m1s-core --release
 
 ```text
 src/
-  ffi/                Art3m1s、RFVP、KRKR 版本化 C ABI facade
-  runtime/            Artemis 运行时、输入、媒体和帧推进
-  compositor/         图层树、转场、动画和 DrawList 构建
-  host/               事件、资源、媒体和日志边界
-  render_pipeline/    共享渲染契约的 core 侧组合层
-  profiler/           性能采样和快照
+  ffi/
+    artemis/          Artemis v1 C ABI
+    engines/          Katze、KRKR、RFVP、Sena、Siglus 的 C ABI 实现
+    support/          共享封面解码、句柄管理与 PCM 输出
+  host/               Artemis 宿主协议及文件、事件和媒体边界
+  runtime/            Artemis 运行时与帧推进
+  compositor/         Artemis 图层、转场与合成
 crates/
-  art3m1s-log/        独立日志 crate
-  art3m1s-media/      独立媒体/FFmpeg 边界
-  art3m1s-render/     共享 DrawList、GPU backend、surface、shader 和 post-process
-  art3m1s-rfvp/       RFVP adapter 与 host-runtime
-  art3m1s-siglus/     Siglus VM 到 art3m1s-render 的兼容接口（实验）
-  art3m1s-krkr/       Kirikiri/KRKR adapter、版本化 ABI 和原生 smoke host
-  asb-interpreter/    ASB/AST/IET 解释器与 Lua 桥
-  art3m1s-emote/      内置 E-Mote 后端
-  pf8/                PFS 归档库（vendored 自 sakarie9/pfs-rs，MIT；
-                      本地扩展见 crates/pf8/VENDORED.md）
-  pfs-upk-rust/       PFS 的 C ABI 封装（产物即 libpfs_upk）
-tools/game-probes/    兼容性探针
-tests/                集成与兼容性测试
-doc/                  宿主接入指南与 FFI 参考
+  engines/            KRKR、RFVP、Siglus 适配 crate
+  artemis-core/       独立 Artemis v2 Core 构建入口
+  artemis-*-host/     Artemis v2 的宿主渲染、媒体和着色器适配
+  art3m1s-render/     共享渲染库
+  art3m1s-emote/      E-Mote PSB 后端
+  art3m1s-log/        共享日志库
+  art3m1s-media/      媒体解码与 FFmpeg
+  asb-interpreter/    Artemis 脚本解释器与 Luau 桥接
+  pf8/                PFS 归档库
+  pfs-upk-rust/       PFS C ABI（libpfs_upk）
+doc/                  宿主接入指南与 ABI 参考
+tools/                宿主绑定、smoke 测试和兼容性探针
 ```
 
 ## 构建与测试
@@ -79,38 +62,41 @@ cargo fmt --check
 cargo build --release
 ```
 
-默认 features 包含 GL、原生 Metal、实验 Vulkan、`rfvp-engine` 和
-`krkr-engine`，不包含 `ffmpeg`。未提供上游 source/build 目录时，KRKR 仅回退到
-不可运行的 bootstrap shim。只用无 GPU 的核心模块时
-`cargo build --no-default-features`。需要商业游戏资源的兼容性测试默认不执行，见
-[tests/README.md](tests/README.md)。
+根目录构建默认启用 Artemis v1 和 GL。原生 Metal、实验 Vulkan、FFmpeg 及其他引擎
+通过相应 feature 启用。Artemis v2 的独立构建由 Host 提供 IO 和画面输出，可运行
+`cargo build --release --manifest-path crates/artemis-core/Cargo.toml`，接入方式见
+[Host 接入指南](doc/HOST_INTEGRATION.md#artemis-v2-c)。
+需要商业游戏资源的兼容性测试默认不执行，见 [tests/README.md](tests/README.md)。
 
 KRKR 的当前构建层次如下：
 
 ```bash
 # core ABI/bootstrap 检查；native shim 返回 unsupported，不能运行游戏
 cargo test --locked --offline \
-  --manifest-path crates/art3m1s-krkr/Cargo.toml \
+  --manifest-path crates/engines/art3m1s-krkr/Cargo.toml \
   --features native-bootstrap
 
 # macOS 上游真实 runtime smoke；需要已准备的 KRKRSDL3 source/build checkout
 VCPKG_ROOT=/path/to/vcpkg \
 KRKRSDL3_SOURCE_DIR=/path/to/krkrsdl3 \
 KRKRSDL3_BUILD_DIR=/path/to/krkrsdl3_build \
-cargo build --manifest-path crates/art3m1s-krkr/Cargo.toml \
+cargo build --manifest-path crates/engines/art3m1s-krkr/Cargo.toml \
   --features native-upstream-smoke \
   --bin krkr_upstream_smoke
 ```
 
 上游 revision、CMake 前置条件和 smoke 运行参数见
-[crates/art3m1s-krkr/README.md](crates/art3m1s-krkr/README.md) 与
-[crates/art3m1s-krkr/UPSTREAM.md](crates/art3m1s-krkr/UPSTREAM.md)。`native-upstream-smoke`
+[crates/engines/art3m1s-krkr/README.md](crates/engines/art3m1s-krkr/README.md) 与
+[crates/engines/art3m1s-krkr/UPSTREAM.md](crates/engines/art3m1s-krkr/UPSTREAM.md)。`native-upstream-smoke`
 用于单机无窗口探针。生产宿主的 macOS、Windows、Linux、Android 和原生 SwiftUI iOS
 构建均须显式提供 `KRKRSDL3_SOURCE_DIR`、`KRKRSDL3_BUILD_DIR`、`VCPKG_ROOT` 并使用
 `--krkr`，以防误把 bootstrap 当成真实引擎。任意 Windows `.dll`/`.tpm` 插件和真实
 扬声器输出仍未接入；各平台需分别进行实际构建和游戏验证。
 
 ## 宿主接入
+
+Artemis v2 提供独立的纯 Core 动态库，宿主负责资源和存档 IO、音视频设备、GPU 绘制和呈现。
+构建与调用方式见 [Host v2 接入指南](doc/HOST_INTEGRATION.md#artemis-v2-c)。
 
 线程、生命周期、帧循环、资源边界和 KRKR 接入约定见
 [doc/HOST_INTEGRATION.md](doc/HOST_INTEGRATION.md)；三个入口的完整 C ABI 声明与协议见
@@ -119,6 +105,10 @@ cargo build --manifest-path crates/art3m1s-krkr/Cargo.toml \
 [doc/SHADER_ABI.md](doc/SHADER_ABI.md)。
 SceneColor、render/output size 与线性 post-process 设计见
 [doc/POST_PROCESS.md](doc/POST_PROCESS.md)。
+
+Artemis 导出重构的现状审计见 [doc/EXPORT_AUDIT.md](doc/EXPORT_AUDIT.md)，
+Host ABI v2 的接口契约见 [doc/HOST_ABI_V2.md](doc/HOST_ABI_V2.md)，实施进度见 [GOAL.md](GOAL.md)。
+v2 C ABI 尚未发布；RFVP、KRKR、Siglus 不在本轮重构范围内。
 
 ## 状态与限制
 
@@ -141,7 +131,7 @@ SceneColor、render/output size 与线性 post-process 设计见
 可保持各自许可。例外：`crates/pf8` 保留上游
 [MIT 许可](crates/pf8/LICENSE)。
 
-`crates/art3m1s-krkr` 的上游 KRKRSDL3 代码不属于 MPL-2.0；其 pin、许可证和附加条款见
-[THIRD_PARTY_NOTICES.md](crates/art3m1s-krkr/THIRD_PARTY_NOTICES.md)。若分发基于
+`crates/engines/art3m1s-krkr` 的上游 KRKRSDL3 代码不属于 MPL-2.0；其 pin、许可证和附加条款见
+[THIRD_PARTY_NOTICES.md](crates/engines/art3m1s-krkr/THIRD_PARTY_NOTICES.md)。若分发基于
 KRKRSDL3 修改版的商业游戏移植二进制，必须按其条款公开相应修改源码并保留上游版权和
 许可证文本。

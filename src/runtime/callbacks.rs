@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use super::magic_path;
-use crate::ffi;
 use crate::host_files::HostResources;
 
 pub(super) type LayerInfoTable =
@@ -21,6 +20,8 @@ pub(super) struct FfiCallbacks {
     pub magic_paths: std::sync::Arc<magic_path::MagicPathTable>,
     pub layer_info: LayerInfoTable,
     pub resources: HostResources,
+    pub host: crate::host::HostSession,
+    pub surface_cache: Arc<std::sync::Mutex<SurfaceCache>>,
     pub volumes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f32>>>,
     pub debug_skip_active: Arc<AtomicBool>,
     pub script_status: Arc<AtomicU8>,
@@ -28,11 +29,10 @@ pub(super) struct FfiCallbacks {
 }
 
 /// overrideKey 状态位集合（docs/lua/engine/overrideKey.txt）。
-pub(super) const OVERRIDE_IS_PUSH: u32 = 2;
-pub(super) const OVERRIDE_IS_DOWN: u32 = 4;
-pub(super) const OVERRIDE_IS_DOWN_EDGE: u32 = 8;
-pub(super) const OVERRIDE_IS_UP_EDGE: u32 = 16;
-pub(super) const OVERRIDE_IS_DECIDE: u32 = 32;
+pub(super) use crate::host::input::{
+    OVERRIDE_IS_DECIDE, OVERRIDE_IS_DOWN, OVERRIDE_IS_DOWN_EDGE, OVERRIDE_IS_PUSH,
+    OVERRIDE_IS_UP_EDGE,
+};
 
 /// isPush 的按键重复阈值：按下 0.5s 后转为持续 true（docs/lua/engine/isPush.txt）。
 const PUSH_REPEAT_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -379,7 +379,7 @@ impl InputSnapshot {
 
 impl EngineCallbacks for FfiCallbacks {
     fn debug(&self, _level: i32, data: &str, _raw: bool) {
-        crate::core_info!("{data}");
+        self.host.log("I", data);
     }
 
     fn enqueue_tag(&self, _tag: String, _params: HashMap<String, String>) {}
@@ -529,26 +529,35 @@ impl EngineCallbacks for FfiCallbacks {
         })
     }
 
+    fn observe_sync_layer_event(&self, event: &asb_interpreter::Event) {
+        self.layer_info.lock().unwrap().observe_sync(event);
+    }
+
+    fn clear_sync_layer_events(&self) {
+        self.layer_info.lock().unwrap().clear_sync();
+    }
+
     fn get_font_list(&self, monospace: bool, vertical: bool) -> Vec<String> {
         // Host 经 art3m1s_set_font_list_v1 推送可用字体族；
         // 未推送时返回空列表（脚本读到"无可选字体"，退化安全）。
-        ffi::query_font_list(monospace, vertical)
+        self.host.query_font_list(monospace, vertical)
     }
 
     fn get_window_state(&self) -> (bool, bool) {
         // (全屏, 最小化)。Host 经 art3m1s_set_window_state_v1 推送。
-        ffi::query_window_state()
+        self.host.query_window_state()
     }
 
     fn write_clipboard(&self, text: &str) {
         // e:writeClipboard → 经 ui_command 转发宿主（Flutter Clipboard.setData）。
-        ffi::write_clipboard(text);
+        self.host
+            .emit_ui("write_clipboard", serde_json::json!({ "string": text }));
     }
 
     fn call_shell_execute(&self, file: &str, params: HashMap<String, String>) -> i32 {
         // e:callShellExecute → 经 ui_command 转发宿主执行（打开 URL/文件/应用）。
         // 宿主异步执行，这里同步返回 0（成功受理）；失败与否由宿主自处理。
-        ffi::emit_ui_command(
+        self.host.emit_ui(
             "shell_execute",
             serde_json::json!({ "file": file, "params": params }),
         );
@@ -565,7 +574,7 @@ impl EngineCallbacks for FfiCallbacks {
 
     fn bind_surface(&self, key: &str) {
         let resolved = magic_path::resolve_path(&self.magic_paths, key);
-        let mut cache = surface_cache().lock().unwrap();
+        let mut cache = self.surface_cache.lock().unwrap();
         surface_cache_bind(&mut cache, &resolved, || {
             self.resources.read_file(&resolved).ok()
         });
@@ -577,7 +586,7 @@ impl EngineCallbacks for FfiCallbacks {
 
     fn unbind_surface(&self, key: &str) {
         let resolved = magic_path::resolve_path(&self.magic_paths, key);
-        let mut cache = surface_cache().lock().unwrap();
+        let mut cache = self.surface_cache.lock().unwrap();
         surface_cache_unbind(&mut cache, &resolved);
     }
 
@@ -641,7 +650,7 @@ impl EngineCallbacks for FfiCallbacks {
     fn load_png_comments(&self, path: &str) -> Option<HashMap<String, String>> {
         let resolved = magic_path::resolve_path(&self.magic_paths, path);
         let bytes = self.resources.read_file(&resolved).ok()?;
-        let comments = parse_png_text_chunks(&bytes);
+        let comments = asb_interpreter::lua_engine::parse_png_text_chunks(&bytes);
         if comments.is_empty() {
             None
         } else {
@@ -694,8 +703,7 @@ impl EngineCallbacks for FfiCallbacks {
 
 // ── surface 绑定缓存 ────────────────────────────────────────────────
 //
-// FfiCallbacks 的字段集合被 project.rs 的构造点固定，故缓存表用进程级
-// 静态量持有（单运行时进程模型下等价于运行时字段）。
+// 每个 runtime 拥有自己的缓存，callbacks 只共享该 runtime 的引用。
 
 /// 单条 surface 绑定：引用计数 + 预取的文件字节（读取失败时为 None，
 /// 但计数语义照常生效）。
@@ -707,16 +715,7 @@ pub(super) struct SurfaceEntry {
     pub bytes: Option<Vec<u8>>,
 }
 
-type SurfaceCache = HashMap<String, SurfaceEntry>;
-
-fn surface_cache() -> &'static std::sync::Mutex<SurfaceCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SurfaceCache>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-pub(super) fn clear_surface_cache() {
-    surface_cache().lock().unwrap().clear();
-}
+pub(super) type SurfaceCache = HashMap<String, SurfaceEntry>;
 
 /// bind：引用计数 +1；首次绑定时经 loader 预取字节。返回新的计数。
 pub(super) fn surface_cache_bind(
@@ -1105,6 +1104,8 @@ mod tests {
             magic_paths: Arc::clone(&magic_paths),
             layer_info: Arc::new(std::sync::Mutex::new(Default::default())),
             resources: crate::host_files::default_resources().clone(),
+            host: crate::host::HostSession::legacy(),
+            surface_cache: Default::default(),
             volumes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             debug_skip_active: Arc::new(AtomicBool::new(false)),
             script_status: Arc::new(AtomicU8::new(0)),
@@ -1142,6 +1143,8 @@ mod tests {
                 as Arc<magic_path::MagicPathTable>,
             layer_info: Arc::new(std::sync::Mutex::new(Default::default())),
             resources: crate::host_files::default_resources().clone(),
+            host: crate::host::HostSession::legacy(),
+            surface_cache: Default::default(),
             volumes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             debug_skip_active: Arc::new(AtomicBool::new(false)),
             script_status: Arc::new(AtomicU8::new(0)),
@@ -1149,6 +1152,32 @@ mod tests {
                 crate::runtime::emote::EmoteState::default(),
             )),
         }
+    }
+
+    #[test]
+    fn surface_bindings_belong_to_their_runtime() {
+        use asb_interpreter::EngineCallbacks;
+
+        let mut a = callbacks_with_input(Default::default());
+        let mut b = callbacks_with_input(Default::default());
+        a.resources = crate::host_files::HostResources::new();
+        b.resources = crate::host_files::HostResources::new();
+        a.resources.set_override("face", b"A".to_vec()).unwrap();
+        b.resources.set_override("face", b"B".to_vec()).unwrap();
+        a.bind_surface("face");
+        a.bind_surface("face");
+        b.bind_surface("face");
+        assert_eq!(a.surface_cache.lock().unwrap()["face"].refs, 2);
+        assert_eq!(b.surface_cache.lock().unwrap()["face"].refs, 1);
+        assert_eq!(
+            b.surface_cache.lock().unwrap()["face"].bytes.as_deref(),
+            Some(&b"B"[..])
+        );
+        a.unbind_surface("face");
+        drop(a);
+        assert_eq!(b.surface_cache.lock().unwrap()["face"].refs, 1);
+        b.unbind_surface("face");
+        assert!(b.surface_cache.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1187,36 +1216,4 @@ mod tests {
         assert_eq!(callbacks.get_touch_point(0), (320, 240));
         assert_eq!(callbacks.get_touch_point(1), (0, 0));
     }
-}
-
-/// Parse PNG tEXt chunks into `keyword -> text` map.
-fn parse_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    const SIG: usize = 8;
-    if bytes.len() < SIG || &bytes[..SIG] != b"\x89PNG\r\n\x1a\n" {
-        return out;
-    }
-    let mut i = SIG;
-    while i + 8 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        let typ = &bytes[i + 4..i + 8];
-        let data_start = i + 8;
-        let data_end = data_start + len;
-        if data_end > bytes.len() {
-            break;
-        }
-        if typ == b"tEXt" {
-            let data = &bytes[data_start..data_end];
-            if let Some(nul) = data.iter().position(|&b| b == 0) {
-                let keyword: String = data[..nul].iter().map(|&b| b as char).collect();
-                let text: String = data[nul + 1..].iter().map(|&b| b as char).collect();
-                out.insert(keyword, text);
-            }
-        }
-        if typ == b"IEND" {
-            break;
-        }
-        i = data_end + 4;
-    }
-    out
 }

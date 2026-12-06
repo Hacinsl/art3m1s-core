@@ -3,15 +3,17 @@
 //! ASB 脚本解释器的核心实现，使用迭代而非递归来避免栈溢出。
 
 use crate::error::{Error, Result};
-use crate::event::{CallbackResult, Event, EventCallback, ScriptLoader, WaitReason, default_callback};
+use crate::event::{
+    CallbackResult, Event, EventCallback, ScriptLoader, WaitReason, default_callback,
+};
 use crate::expression::ExpressionEvaluator;
 use crate::lua_engine::{DefaultEngineCallbacks, EngineContext, TAG_FILTER_REGISTRY_KEY};
 use crate::r#macro::MacroRegistry;
 use crate::script::{Instruction, Script};
 use crate::tags::{ExecutionContext, TagRegistry, TagResult};
 use crate::variable::{Value, VariableStore};
-use mlua::Lua;
-use std::collections::HashMap;
+use mlua::{ErrorContext, Lua, LuaOptions, StdLib};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Artemis 兼容：字符串算术强制转换。
@@ -79,6 +81,13 @@ struct QueuedWaitCheckpoint {
     immediate_count: usize,
     /// When true, onLoad follow-up may run before this wait is re-emitted.
     allow_queue: bool,
+    host_interrupt: Option<HostWaitTiming>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostWaitTiming {
+    start: Option<(u64, u64)>,
+    allow_helper_return: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +189,9 @@ impl Default for InterpreterConfig {
 pub enum ExecutionResult {
     /// 执行完成
     Completed,
+    /// A resumable interpreter is waiting for Host IO; the PC is already owned
+    /// by the continuation and must not be advanced by the Host.
+    HostIoPending,
     /// 等待用户输入
     Wait(Event),
     /// 调用外部脚本
@@ -203,6 +215,44 @@ enum LuaTagFilterDecision {
     Missing,
     PassThrough,
     Consume,
+    Pending,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterOrigin {
+    Inline,
+    DynamicInline,
+    Queued,
+}
+
+struct PendingLuaFilter {
+    instruction: Instruction,
+    origin: FilterOrigin,
+    decision: Option<LuaTagFilterDecision>,
+}
+
+enum HostResourceAction {
+    EnterLabel(String),
+    KeepPosition,
+    RegisterMacros,
+    Boot,
+    BootMacros(String),
+}
+
+struct PendingHostResource {
+    request: crate::io_continuation::IoRequest,
+    action: HostResourceAction,
+}
+
+struct ParkedSaveQueue {
+    tags: Vec<(String, HashMap<String, String>)>,
+    immediate_count: usize,
+    stack_override: Option<Vec<(String, usize)>>,
+}
+
+struct DeferredEvents {
+    remaining: Vec<Event>,
+    queued: bool,
 }
 
 fn lua_filter_consumes(value: &mlua::Value) -> bool {
@@ -300,6 +350,14 @@ pub struct Interpreter {
     macro_files: HashMap<String, Vec<String>>,
     /// Compiled macros retain file-local labels and absolute branch addresses.
     compiled_macro_files: HashMap<String, String>,
+    resumable_io: bool,
+    io_task: Option<crate::io_continuation::IoTask>,
+    loading_lua: VecDeque<(String, usize, String)>,
+    loading_lua_key: Option<(String, usize)>,
+    io_filter: Option<PendingLuaFilter>,
+    io_resource: Option<PendingHostResource>,
+    parked_save_queue: Option<ParkedSaveQueue>,
+    deferred_events: Option<DeferredEvents>,
 }
 
 fn json_to_lua_value(lua: &Lua, value: serde_json::Value) -> mlua::Result<mlua::Value> {
@@ -343,8 +401,8 @@ fn json_to_lua_value(lua: &Lua, value: serde_json::Value) -> mlua::Result<mlua::
 }
 
 fn lua_integer_value(value: i64) -> mlua::Value {
-    if (i32::MIN as i64..=i32::MAX as i64).contains(&value) {
-        mlua::Value::Integer(value as mlua::Integer)
+    if let Ok(value) = i32::try_from(value) {
+        mlua::Value::Integer(value)
     } else {
         mlua::Value::Number(value as f64)
     }
@@ -399,14 +457,6 @@ fn parse_canonical_integer_key(key: &str) -> Option<i64> {
     }
 }
 
-/// 当前时间（毫秒），与 `e:now()` 同源，供 getScriptWaitReason 的 time 键使用。
-fn now_millis_i64() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 fn same_call_stack(left: &[CallFrame], right: &[CallFrame]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(actual, expected)| {
@@ -417,7 +467,45 @@ fn same_call_stack(left: &[CallFrame], right: &[CallFrame]) -> bool {
 impl Interpreter {
     /// 创建新的解释器实例
     pub fn new(config: InterpreterConfig) -> Self {
-        let lua = Lua::new();
+        Self::initialize(config, StdLib::ALL_SAFE, |operation, error| {
+            #[cfg(feature = "console-diagnostics")]
+            {
+                eprintln!("{operation}: {error}");
+                Ok(())
+            }
+            #[cfg(not(feature = "console-diagnostics"))]
+            Err(error.context(operation))
+        })
+        .expect("initialize Artemis interpreter")
+    }
+
+    /// Create an interpreter and return any Luau setup failure to the caller.
+    pub fn try_new(config: InterpreterConfig) -> Result<Self> {
+        Self::try_new_with_libs(config, StdLib::ALL_SAFE)
+    }
+
+    /// Initialize a VM whose module reads go through resumable Host I/O.
+    pub fn try_new_hosted(config: InterpreterConfig) -> Result<Self> {
+        let mut interpreter = Self::try_new_with_libs(config, StdLib::ALL_SAFE ^ StdLib::PACKAGE)?;
+        interpreter.enable_resumable_io()?;
+        Ok(interpreter)
+    }
+
+    fn try_new_with_libs(config: InterpreterConfig, libraries: StdLib) -> Result<Self> {
+        Ok(Self::initialize(config, libraries, |operation, error| {
+            Err(error.context(operation))
+        })?)
+    }
+
+    fn initialize(
+        config: InterpreterConfig,
+        libraries: StdLib,
+        on_error: impl Fn(&'static str, mlua::Error) -> mlua::Result<()>,
+    ) -> mlua::Result<Self> {
+        let lua = Lua::new_with(libraries, LuaOptions::default())?;
+        let check = |operation, result: mlua::Result<()>| {
+            result.or_else(|error| on_error(operation, error))
+        };
 
         // 注入 Pluto 序列化——使用 serde_json 作为持久化后端。
         // Artemis 脚本调用 pluto.persist(refs, tbl) / pluto.unpersist(refs, str)
@@ -435,9 +523,10 @@ impl Interpreter {
             end
         "#;
 
-        if let Err(e) = lua.load(pluto_code).exec() {
-            eprintln!("警告: 注入 Pluto 桩实现失败: {:?}", e);
-        }
+        check(
+            "install Pluto compatibility functions",
+            lua.load(pluto_code).exec(),
+        )?;
 
         // 注册 JSON 编解码函数
         let encode = lua.create_function(|lua, value: mlua::Value| {
@@ -455,31 +544,37 @@ impl Interpreter {
                 .map_err(|e| mlua::Error::external(format!("JSON decode: {e}")))?;
             json_to_lua_value(lua, value)
         });
-        if let Err(e) = encode.and_then(|f| lua.globals().set("__art3m1s_json_encode", f)) {
-            eprintln!("警告: 注册 JSON encode 失败: {:?}", e);
-        }
-        if let Err(e) = decode.and_then(|f| lua.globals().set("__art3m1s_json_decode", f)) {
-            eprintln!("警告: 注册 JSON decode 失败: {:?}", e);
-        }
+        check(
+            "register JSON encoder",
+            encode.and_then(|f| lua.globals().set("__art3m1s_json_encode", f)),
+        )?;
+        check(
+            "register JSON decoder",
+            decode.and_then(|f| lua.globals().set("__art3m1s_json_decode", f)),
+        )?;
 
         // 注入 Artemis 兼容的算术强制转换：字符串自动转数字，非数字字符串视为 0。
         // Artemis 引擎使用定制 Lua，允许 "off" * 5 → 0、"100" + 20 → 120 等。
         // 标准 Lua 5.1 会在这种运算上崩溃，而大量游戏脚本依赖此行为。
-        if let Err(e) = lua.load(ARITHMETIC_COERCION_CODE).exec() {
-            eprintln!("警告: 注入算术强制转换失败: {:?}", e);
-        }
+        check(
+            "install arithmetic compatibility functions",
+            lua.load(ARITHMETIC_COERCION_CODE).exec(),
+        )?;
 
-        // Luau intentionally omits Lua's debug library. Keep the diagnostic
-        // probe available on every backend without requiring debug.traceback.
-        let traceback = lua.create_function(|lua, message: String| {
-            lua.globals().set("__artemis_last_error", message.clone())?;
-            Ok(message)
-        });
-        if let Err(e) = traceback.and_then(|function| {
-            lua.globals().set("__art3m1s_traceback", function)
-        }) {
-            eprintln!("警告: 注册错误探针失败: {:?}", e);
-        }
+        // 注入探针：注册全局错误追踪器，记录最后发生的 Lua 错误及其调用栈。
+        check(
+            "install Lua traceback handler",
+            lua.load(
+                r#"
+            __artemis_last_error = nil
+            function __artemis_traceback(msg)
+                __artemis_last_error = msg .. "\n" .. debug.traceback("", 2)
+                return msg
+            end
+        "#,
+            )
+            .exec(),
+        )?;
 
         let variables = Arc::new(Mutex::new(VariableStore::new()));
         {
@@ -521,15 +616,20 @@ impl Interpreter {
             }
         }
         let mut engine_ctx_inner = EngineContext::new(Box::new(DefaultEngineCallbacks));
+        variables.lock().unwrap().environment = Some(engine_ctx_inner.environment.clone());
         // 共享同一份变量存储给 engine 上下文，使 e:var 能读到解释器写入的变量。
         engine_ctx_inner.variables = Some(Arc::clone(&variables));
         let engine_ctx = Arc::new(Mutex::new(engine_ctx_inner));
-        if let Err(e) = crate::luau_polyfill::install(&lua, Arc::clone(&engine_ctx)) {
-            eprintln!("警告: 注入 Luau 兼容层失败: {:?}", e);
-        }
-        let _ = crate::lua_engine::init_lua_engine_api(&lua, Arc::clone(&engine_ctx));
+        check(
+            "install Luau compatibility functions",
+            crate::luau_polyfill::install(&lua, Arc::clone(&engine_ctx)),
+        )?;
+        check(
+            "register the Lua engine API",
+            crate::lua_engine::init_lua_engine_api(&lua, Arc::clone(&engine_ctx)),
+        )?;
 
-        Self {
+        Ok(Self {
             config,
             scripts: HashMap::new(),
             tag_ini: crate::script::TagIni::default(),
@@ -556,7 +656,15 @@ impl Interpreter {
             macros: MacroRegistry::new(),
             macro_files: HashMap::new(),
             compiled_macro_files: HashMap::new(),
-        }
+            resumable_io: false,
+            io_task: None,
+            loading_lua: VecDeque::new(),
+            loading_lua_key: None,
+            io_filter: None,
+            io_resource: None,
+            parked_save_queue: None,
+            deferred_events: None,
+        })
     }
 
     /// 设置自定义 Lua engine 回调
@@ -565,6 +673,263 @@ impl Interpreter {
     /// 响应 Lua 脚本中 engine 对象（`e`）的方法调用。
     pub fn set_engine_callbacks(&mut self, callbacks: Box<dyn crate::lua_engine::EngineCallbacks>) {
         self.engine_ctx.lock().unwrap().callbacks = callbacks;
+    }
+
+    pub fn enable_resumable_io(&mut self) -> Result<()> {
+        crate::io_continuation::install(self)?;
+        self.resumable_io = true;
+        Ok(())
+    }
+
+    /// Send each Luau `print` call to the caller as tab-separated bytes.
+    /// `None` represents a line larger than the supplied byte limit.
+    pub fn set_print_handler(
+        &self,
+        max_bytes: usize,
+        handler: impl Fn(Option<Vec<u8>>) + Send + 'static,
+    ) -> Result<()> {
+        let globals = self.lua.globals();
+        let tostring: mlua::Function = globals.get("tostring")?;
+        let print = self.lua.create_function(move |_, args: mlua::MultiValue| {
+            let mut line = Some(Vec::new());
+            for (index, value) in args.into_iter().enumerate() {
+                let text: mlua::String = tostring.call(value)?;
+                let bytes = text.as_bytes();
+                if let Some(buffer) = &mut line {
+                    let separator = usize::from(index != 0);
+                    if bytes.len().saturating_add(separator) > max_bytes - buffer.len() {
+                        line = None;
+                    } else {
+                        if separator != 0 {
+                            buffer.push(b'\t');
+                        }
+                        buffer.extend_from_slice(&bytes);
+                    }
+                }
+            }
+            handler(line);
+            Ok(())
+        })?;
+        globals.set("print", print)?;
+        Ok(())
+    }
+
+    /// Configure deterministic Host time and random state before loading scripts.
+    /// Until the first snapshot, calendar and monotonic time both start at zero.
+    pub fn enable_host_services(&mut self, random_seed: u64) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.scripts.is_empty() {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "Host services must be configured before loading scripts".into(),
+            });
+        }
+        let seed: mlua::Function = self
+            .lua
+            .globals()
+            .get::<mlua::Table>("math")?
+            .get("randomseed")?;
+        seed.call::<()>(random_seed as u32)?;
+        let environment = self.engine_ctx.lock().unwrap().environment.clone();
+        let mut environment = environment.lock().unwrap();
+        environment.time = Some(crate::HostTime::default());
+        environment.random_state = Some(random_seed);
+        Ok(())
+    }
+
+    /// Update an enabled Host clock without running Lua or restarting suspended IO.
+    pub fn set_host_time(&mut self, time: crate::HostTime) -> Result<()> {
+        time.validate()?;
+        let environment = self.engine_ctx.lock().unwrap().environment.clone();
+        let mut environment = environment.lock().unwrap();
+        if environment.time.is_none() {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "Host services have not been enabled".into(),
+            });
+        }
+        environment.time = Some(time);
+        Ok(())
+    }
+
+    pub fn pending_host_io(&self) -> Option<&crate::io_continuation::IoRequest> {
+        if let Some(resource) = &self.io_resource {
+            return Some(&resource.request);
+        }
+        self.io_task
+            .as_ref()
+            .and_then(|task| task.pending_request())
+    }
+
+    pub fn resume_host_io(
+        &mut self,
+        response: crate::io_continuation::IoResponse,
+    ) -> Result<crate::io_continuation::IoProgress> {
+        if self.io_resource.is_some() {
+            return self.resume_host_resource(response);
+        }
+        let task = self.io_task.as_mut().ok_or_else(|| Error::RuntimeError {
+            line: self.current_line,
+            message: "no Lua IO continuation is waiting".into(),
+        })?;
+        let progress = task.step(Some(response))?;
+        if progress == crate::io_continuation::IoProgress::Completed {
+            if let Some(filter) = &mut self.io_filter {
+                let result = task
+                    .take_result()
+                    .and_then(|values| values.into_iter().next())
+                    .unwrap_or(mlua::Value::Nil);
+                filter.decision = Some(if lua_filter_consumes(&result) {
+                    LuaTagFilterDecision::Consume
+                } else {
+                    LuaTagFilterDecision::PassThrough
+                });
+            }
+            self.io_task = None;
+            if let Some(key) = self.loading_lua_key.take() {
+                self.executed_lua_blocks.insert(key);
+            }
+        }
+        Ok(progress)
+    }
+
+    pub fn clear_host_io(&mut self) {
+        self.restore_save_queue();
+        {
+            let mut ctx = self.engine_ctx.lock().unwrap();
+            if ctx.has_sync_layer_preview {
+                ctx.has_sync_layer_preview = false;
+                ctx.callbacks.clear_sync_layer_events();
+            }
+        }
+        self.io_task = None;
+        self.loading_lua.clear();
+        self.loading_lua_key = None;
+        self.io_filter = None;
+        self.io_resource = None;
+        self.deferred_events = None;
+    }
+
+    fn check_io_idle(&self) -> Result<()> {
+        if self.io_task.is_some() || self.io_filter.is_some() || self.io_resource.is_some() {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "cannot replace script state while Host IO is pending".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn uses_host_resources(&self) -> bool {
+        self.resumable_io && self.file_loader.is_none() && self.script_loader.is_none()
+    }
+
+    fn request_host_resource(&mut self, file: &str, action: HostResourceAction) -> Result<()> {
+        self.check_io_idle()?;
+        self.io_resource = Some(PendingHostResource {
+            request: crate::io_continuation::IoRequest::Read { path: file.into() },
+            action,
+        });
+        Ok(())
+    }
+
+    fn resume_host_resource(
+        &mut self,
+        response: crate::io_continuation::IoResponse,
+    ) -> Result<crate::io_continuation::IoProgress> {
+        use crate::io_continuation::{IoFailure, IoProgress, IoRequest, IoResponse};
+        if !matches!(response, IoResponse::Read(_) | IoResponse::Failed { .. }) {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "Host resource completion must contain file bytes or a failure".into(),
+            });
+        }
+        let resource = self.io_resource.take().unwrap();
+        let IoRequest::Read { path } = resource.request else {
+            unreachable!()
+        };
+        let boot_script = match &resource.action {
+            HostResourceAction::BootMacros(script) => Some(script.clone()),
+            _ => None,
+        };
+        let optional =
+            matches!(resource.action, HostResourceAction::RegisterMacros) || boot_script.is_some();
+        let result = match response {
+            IoResponse::Read(data) => match resource.action {
+                HostResourceAction::RegisterMacros | HostResourceAction::BootMacros(_) => {
+                    self.load_macro_bytes(&path, &data).map(|_| ())
+                }
+                action => {
+                    self.load_file(&path, &data)?;
+                    match action {
+                        HostResourceAction::EnterLabel(label) => {
+                            self.enter_loaded_script(&path, &label)?
+                        }
+                        HostResourceAction::Boot => self.finish_boot(&path)?,
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            },
+            IoResponse::Failed { kind, message } => {
+                if kind == IoFailure::NotFound
+                    && path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+                    && let HostResourceAction::EnterLabel(label) = resource.action
+                {
+                    let target = format!("{path}.iet");
+                    if self.scripts.contains_key(&target) {
+                        self.enter_loaded_script(&target, &label)
+                    } else {
+                        self.request_host_resource(&target, HostResourceAction::EnterLabel(label))
+                    }
+                } else {
+                    Err(Error::RuntimeError {
+                        line: self.current_line,
+                        message: format!("Host resource {path}: {}: {message}", kind.as_str()),
+                    })
+                }
+            }
+            _ => unreachable!(),
+        };
+        if optional {
+            if let Err(error) = result
+                && boot_script.is_none()
+            {
+                self.engine_ctx.lock().unwrap().callbacks.debug(
+                    0,
+                    &format!("macroadd 加载失败 {path}: {error}"),
+                    false,
+                );
+            }
+        } else {
+            result?;
+        }
+        if let Some(script) = boot_script {
+            self.position_boot(&script)?;
+        }
+        Ok(if self.pending_host_io().is_some() {
+            IoProgress::Waiting
+        } else {
+            IoProgress::Completed
+        })
+    }
+
+    fn drive_loading_lua(&mut self) -> Result<bool> {
+        while let Some((name, index, code)) = self.loading_lua.pop_front() {
+            let mut task =
+                crate::io_continuation::IoTask::compile(&self.lua, code.as_bytes(), &name)?;
+            let key = (name, index);
+            if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
+                self.io_task = Some(task);
+                self.loading_lua_key = Some(key);
+                return Ok(true);
+            }
+            self.executed_lua_blocks.insert(key);
+        }
+        Ok(false)
     }
 
     /// 获取 Lua engine 上下文
@@ -587,14 +952,9 @@ impl Interpreter {
         name: &str,
         params: &std::collections::HashMap<String, String>,
     ) -> Option<i32> {
-        let filter: mlua::Function = {
-            let ctx = self.engine_ctx.lock().unwrap();
-            let key = ctx.event_filter.as_ref()?;
-            self.lua.registry_value(key).ok()?
-        };
-
-        let params_table = match self.lua.create_table() {
-            Ok(table) => table,
+        let (filter, args) = match self.event_filter_invocation(name, params) {
+            Ok(Some(invocation)) => invocation,
+            Ok(None) => return None,
             Err(err) => {
                 self.engine_ctx.lock().unwrap().callbacks.debug(
                     0,
@@ -604,23 +964,7 @@ impl Interpreter {
                 return Some(2);
             }
         };
-        for (k, v) in params {
-            let _ = params_table.set(k.as_str(), v.as_str());
-        }
-        // setEventFilter specifies the same engine object as calllua, not an
-        // empty placeholder table: filters may call e:var and e:tag.
-        let engine_obj: mlua::AnyUserData = match self.lua.globals().get("__engine") {
-            Ok(engine) => engine,
-            Err(err) => {
-                self.engine_ctx.lock().unwrap().callbacks.debug(
-                    0,
-                    &format!("eventFilter setup error: missing __engine: {err}"),
-                    false,
-                );
-                return Some(2);
-            }
-        };
-        match filter.call::<i32>((engine_obj, name, params_table)) {
+        match filter.call::<i32>(args) {
             Ok(result) => Some(result),
             Err(err) => {
                 self.engine_ctx.lock().unwrap().callbacks.debug(
@@ -635,8 +979,50 @@ impl Interpreter {
         }
     }
 
+    fn event_filter_invocation(
+        &self,
+        name: &str,
+        params: &HashMap<String, String>,
+    ) -> mlua::Result<Option<(mlua::Function, mlua::MultiValue)>> {
+        let filter = {
+            let ctx = self.engine_ctx.lock().unwrap();
+            let Some(key) = ctx.event_filter.as_ref() else {
+                return Ok(None);
+            };
+            self.lua.registry_value(key)?
+        };
+        let table = self.lua.create_table()?;
+        for (key, value) in params {
+            table.set(key.as_str(), value.as_str())?;
+        }
+        let engine = self.lua.globals().get::<mlua::AnyUserData>("__engine")?;
+        let args = mlua::MultiValue::from_vec(vec![
+            mlua::Value::UserData(engine),
+            mlua::Value::String(self.lua.create_string(name)?),
+            mlua::Value::Table(table),
+        ]);
+        Ok(Some((filter, args)))
+    }
+
+    /// Prepare the filter for a matched event without invoking it. The caller
+    /// owns this task and must finish it before advancing the scenario.
+    pub fn host_event_filter_task(
+        &self,
+        name: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<Option<crate::io_continuation::IoTask>> {
+        self.check_host_handler_ready()?;
+        self.sync_script_state_to_engine();
+        self.event_filter_invocation(name, params)?
+            .map(|(filter, args)| {
+                crate::io_continuation::IoTask::from_function(&self.lua, filter, args)
+            })
+            .transpose()
+    }
+
     /// 加载脚本（从文本）
     pub fn load_script(&mut self, name: &str, content: &str) -> Result<()> {
+        self.check_io_idle()?;
         let script = Script::parse_with_tag_ini(name, content, Some(&self.tag_ini))?;
         self.insert_script(name.to_string(), script);
         // Artemis 语义（docs/tag/system/lua.md）：[lua] 块在**文件加载时**执行，
@@ -674,6 +1060,7 @@ impl Interpreter {
     ///
     /// 同名脚本重新加载视为全新文件：先清除旧的已执行标记再逐块执行。
     fn run_lua_blocks_at_load(&mut self, name: &str) -> Result<()> {
+        self.loading_lua.retain(|(script, _, _)| script != name);
         self.executed_lua_blocks
             .retain(|(script, _)| script != name);
 
@@ -689,6 +1076,10 @@ impl Interpreter {
         };
 
         for (idx, code) in blocks {
+            if self.resumable_io {
+                self.loading_lua.push_back((name.to_string(), idx, code));
+                continue;
+            }
             self.lua
                 .load(&code)
                 .set_name(name)
@@ -701,6 +1092,7 @@ impl Interpreter {
 
     /// 加载脚本（从 ASB 二进制数据）
     pub fn load_asb(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        self.check_io_idle()?;
         let script = Script::parse_asb(name, data, self.config.encoding)?;
         self.insert_script(name.to_string(), script);
         self.run_lua_blocks_at_load(name)
@@ -717,13 +1109,20 @@ impl Interpreter {
     /// - `.ast` - 文本格式（未加密）
     /// - `.asb` - 二进制格式（加密）
     pub fn load_file(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        self.check_io_idle()?;
+        let script = self.parse_file(name, data)?;
+        self.insert_script(name.to_string(), script);
+        self.run_lua_blocks_at_load(name)
+    }
+
+    fn parse_file(&self, name: &str, data: &[u8]) -> Result<Script> {
         // 检查是否是 ASB 二进制格式（魔数: ASB\0）
         if data.len() >= 4 && &data[0..4] == b"ASB\x00" {
-            self.load_asb(name, data)
+            Script::parse_asb(name, data, self.config.encoding)
         } else {
             // 作为文本处理，按 system.ini 的 CHARSET 解码。
             let (text, _, _) = self.config.encoding.decode(data);
-            self.load_script(name, &text)
+            Script::parse_with_tag_ini(name, &text, Some(&self.tag_ini))
         }
     }
 
@@ -768,6 +1167,12 @@ impl Interpreter {
 
     /// 设置起始标签并开始执行
     pub fn start(&mut self, script: &str, label: &str) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.scripts.contains_key(script) && self.uses_host_resources() {
+            self.set_start_position(script, 0);
+            return self
+                .request_host_resource(script, HostResourceAction::EnterLabel(label.into()));
+        }
         // 确保脚本已加载
         if !self.scripts.contains_key(script) {
             self.load_external_script(script)?;
@@ -783,6 +1188,12 @@ impl Interpreter {
             .get_label_line(label)
             .ok_or_else(|| Error::LabelNotFound(label.to_string()))?;
 
+        self.set_start_position(script, line);
+        Ok(())
+    }
+
+    fn set_start_position(&mut self, script: &str, line: usize) {
+        self.deferred_events = None;
         self.current_script = Some(script.to_string());
         self.current_line = line;
         self.call_stack.clear();
@@ -794,8 +1205,6 @@ impl Interpreter {
         self.variables.lock().unwrap().retain_macro_scopes(0);
         // 显式定位属于「顺序到达」，清掉可能残留的跳转到达标记。
         self.arrived_by_jump = false;
-
-        Ok(())
     }
 
     /// Reset the script execution boundary for `[reset]`.
@@ -806,6 +1215,7 @@ impl Interpreter {
     /// may consume state written immediately before `[reset]`. The old program
     /// counter, call/queue state and wait metadata must not cross the boundary.
     pub fn reset_execution_state(&mut self) {
+        self.clear_host_io();
         self.current_script = None;
         self.current_line = 0;
         self.call_stack.clear();
@@ -824,6 +1234,10 @@ impl Interpreter {
         // route the next boot; the boot script is responsible for resetting
         // its own Lua tables.
         let mut ctx = self.engine_ctx.lock().unwrap();
+        if ctx.has_sync_layer_preview {
+            ctx.has_sync_layer_preview = false;
+            ctx.callbacks.clear_sync_layer_events();
+        }
         ctx.tag_queue.clear();
         ctx.immediate_tag_count = 0;
         ctx.event_handlers.clear();
@@ -837,6 +1251,14 @@ impl Interpreter {
 
     /// 执行到下一个等待点（迭代版本，避免栈溢出）
     pub fn step(&mut self) -> Result<ExecutionResult> {
+        if self.parked_save_queue.is_some() {
+            return Err(
+                self.invalid_save_hook("finish the Host save hook before advancing the scenario")
+            );
+        }
+        if self.pending_host_io().is_some() {
+            return Ok(ExecutionResult::HostIoPending);
+        }
         // 进入执行即视为旧等待已结束：清掉 getScriptWaitReason 的数据源，
         // 返回新的 Wait 时再写入（等待期间宿主不会调 step，信息保持可读）。
         self.engine_ctx.lock().unwrap().wait_reason_info = None;
@@ -849,28 +1271,55 @@ impl Interpreter {
 
     fn step_inner(&mut self) -> Result<ExecutionResult> {
         loop {
-            // A queued handler may return to a PC that is already the next
-            // script instruction. Re-emit the original wait before flushing
-            // deferred tags or executing that instruction.
-            //
-            // Load-restored waits set `allow_queue` so onLoad follow-up can
-            // run first; only hold once that queue is empty.
-            if self.queued_wait_blocks_before_flush()
-                && let Some(event) = self.queued_wait_at_current_position()
-            {
-                self.last_wait_from_queue = true;
-                self.last_queue_pause_is_wait = true;
-                return Ok(ExecutionResult::Wait(event));
+            if self.request_missing_position()? {
+                return Ok(ExecutionResult::HostIoPending);
             }
-            // 先抽干 Lua 通过 e:tag{} 排队的标签（如图层操作），它们由上一条
-            // [calllua]/[lua] 产生，必须走标签管线才能发出对应事件。
-            if let Some(result) = self.flush_tag_queue()? {
-                return Ok(result);
+            if self.drive_loading_lua()? {
+                return Ok(ExecutionResult::HostIoPending);
             }
-            if let Some(event) = self.queued_wait_at_current_position() {
-                self.last_wait_from_queue = true;
-                self.last_queue_pause_is_wait = true;
-                return Ok(ExecutionResult::Wait(event));
+            if let Some(deferred) = self.deferred_events.take() {
+                if let Some(result) = self.emit_many(deferred.remaining, deferred.queued)? {
+                    return Ok(result);
+                }
+                if !deferred.queued {
+                    self.current_line += 1;
+                }
+            }
+            let resuming_inline_filter = self.io_filter.as_ref().is_some_and(|filter| {
+                filter.origin != FilterOrigin::Queued && filter.decision.is_some()
+            });
+            let resuming_dynamic_filter = self.io_filter.as_ref().is_some_and(|filter| {
+                filter.origin == FilterOrigin::DynamicInline && filter.decision.is_some()
+            });
+            // Finish the suspended tag before draining commands emitted by its filter.
+            if !resuming_inline_filter {
+                // A queued handler may return to a PC that is already the next
+                // script instruction. Re-emit the original wait before flushing
+                // deferred tags or executing that instruction.
+                //
+                // Load-restored waits set `allow_queue` so onLoad follow-up can
+                // run first; only hold once that queue is empty.
+                if self.io_filter.is_none()
+                    && self.queued_wait_blocks_before_flush()
+                    && let Some(event) = self.queued_wait_at_current_position()
+                {
+                    self.last_wait_from_queue = true;
+                    self.last_queue_pause_is_wait = true;
+                    return Ok(ExecutionResult::Wait(event));
+                }
+                // 先抽干 Lua 通过 e:tag{} 排队的标签（如图层操作），它们由上一条
+                // [calllua]/[lua] 产生，必须走标签管线才能发出对应事件。
+                if let Some(result) = self.flush_tag_queue()? {
+                    return Ok(result);
+                }
+                if !self.loading_lua.is_empty() {
+                    continue;
+                }
+                if let Some(event) = self.queued_wait_at_current_position() {
+                    self.last_wait_from_queue = true;
+                    self.last_queue_pause_is_wait = true;
+                    return Ok(ExecutionResult::Wait(event));
+                }
             }
             // 走到这里说明队列已抽干，接下来执行的是脚本流里的内联指令；它若产生
             // Wait，current_line 指向的就是该 Wait 指令本身，宿主需要 advance_line()
@@ -897,8 +1346,13 @@ impl Interpreter {
                 return Ok(ExecutionResult::Completed);
             }
 
-            let instruction = script.instructions[self.current_line].clone();
+            let instruction = if resuming_inline_filter {
+                self.io_filter.as_ref().unwrap().instruction.clone()
+            } else {
+                script.instructions[self.current_line].clone()
+            };
 
+            #[cfg(feature = "console-diagnostics")]
             if std::env::var("ASB_TRACE_STEP").is_ok() {
                 eprintln!(
                     "[step] {}:{} tag={} fn={:?}",
@@ -913,7 +1367,8 @@ impl Interpreter {
             // 的分支已经命中并执行完毕，剩余分支必须整段跳过到匹配的 [/if]；
             // 只有经由 if/elseif 条件为假的 Jump 到达时才进入正常求值派发
             // （见 docs/tag/script/if.md 与 tags/condition.rs）。
-            if !arrived_by_jump
+            if !resuming_inline_filter
+                && !arrived_by_jump
                 && !instruction.has("\u{b}index")
                 && (instruction.tag == "elseif" || instruction.tag == "else")
             {
@@ -925,6 +1380,30 @@ impl Interpreter {
             // 处理剧情文本
             if instruction.tag == "__text" {
                 let text = instruction.get("text").unwrap_or("").to_string();
+                // In Artemis, bare scenario text is syntactic sugar for
+                // `[print data="..."]` and must pass through `tagFilters.print`
+                // when registered (e.g. multi-language `[lang]` filtering).
+                let mut print_params = HashMap::new();
+                print_params.insert("data".to_string(), text.clone());
+                print_params.insert(
+                    crate::lua_engine::LITERAL_TAG_PARAMS_KEY.to_string(),
+                    "1".to_string(),
+                );
+                let print_instruction = Instruction {
+                    tag: "print".to_string(),
+                    params: print_params,
+                    line: instruction.line,
+                };
+                match self.dispatch_lua_tag_filter_inner(&print_instruction, false)? {
+                    LuaTagFilterDecision::Pending => {
+                        return Ok(ExecutionResult::HostIoPending);
+                    }
+                    LuaTagFilterDecision::Consume => {
+                        self.current_line += 1;
+                        continue;
+                    }
+                    LuaTagFilterDecision::Missing | LuaTagFilterDecision::PassThrough => {}
+                }
                 let result = self.emit_event(Event::ScenarioText {
                     content: text.clone(),
                     inline: false,
@@ -953,8 +1432,22 @@ impl Interpreter {
                 let key = (script_name.clone(), self.current_line);
                 if !self.executed_lua_blocks.contains(&key) {
                     let code = instruction.get("code").unwrap_or("");
-                    if let Err(e) = self.lua.load(code).exec() {
-                        return Err(Error::LuaError(e));
+                    if self.resumable_io {
+                        let mut task = crate::io_continuation::IoTask::compile(
+                            &self.lua,
+                            code.as_bytes(),
+                            &script_name,
+                        )?;
+                        if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
+                            self.io_task = Some(task);
+                            self.loading_lua_key = Some(key);
+                            self.current_line += 1;
+                            return Ok(ExecutionResult::HostIoPending);
+                        }
+                    } else {
+                        if let Err(e) = self.lua.load(code).exec() {
+                            return Err(Error::LuaError(e));
+                        }
                     }
                     self.executed_lua_blocks.insert(key);
                 }
@@ -964,8 +1457,20 @@ impl Interpreter {
 
             // 执行标签
             let tag_result = self.execute_tag(&instruction, true)?;
+            if resuming_dynamic_filter && matches!(tag_result, TagResult::Dynamic(_)) {
+                return Err(Error::RuntimeError {
+                    line: self.current_line,
+                    message: "不支持嵌套的 tag 标签".into(),
+                });
+            }
 
             match tag_result {
+                TagResult::HostIoPending => {
+                    if self.io_filter.is_none() {
+                        self.current_line += 1;
+                    }
+                    return Ok(ExecutionResult::HostIoPending);
+                }
                 TagResult::Continue => {
                     self.current_line += 1;
                     continue;
@@ -978,7 +1483,9 @@ impl Interpreter {
                     continue;
                 }
                 TagResult::JumpExternal { file, label } => {
-                    self.jump_to_external_script(&file, &label)?;
+                    if self.jump_to_external_script(&file, &label)? {
+                        return Ok(ExecutionResult::HostIoPending);
+                    }
                     continue;
                 }
                 TagResult::Call {
@@ -996,17 +1503,9 @@ impl Interpreter {
                     // 跳转到目标
                     if let Some(target_file) = file {
                         // 跨脚本调用
-                        self.load_external_script(&target_file)?;
-                        let target_script = self
-                            .scripts
-                            .get(&target_file)
-                            .ok_or_else(|| Error::ScriptNotFound(target_file.clone()))?;
-                        let target_line = target_script
-                            .get_label_line(&label)
-                            .ok_or_else(|| Error::LabelNotFound(label.clone()))?;
-
-                        self.current_script = Some(target_file.clone());
-                        self.current_line = target_line;
+                        if self.jump_to_external_script(&target_file, &label)? {
+                            return Ok(ExecutionResult::HostIoPending);
+                        }
                         continue;
                     } else {
                         // 同脚本调用
@@ -1058,17 +1557,8 @@ impl Interpreter {
                     }
                 }
                 TagResult::EmitMany(events) => {
-                    for event in events {
-                        let result = self.emit_event(event.clone());
-                        match result {
-                            CallbackResult::Continue => {}
-                            CallbackResult::Pause => {
-                                return Ok(ExecutionResult::Wait(event));
-                            }
-                            CallbackResult::Abort => {
-                                return Err(Error::Aborted);
-                            }
-                        }
+                    if let Some(result) = self.emit_many(events, false)? {
+                        return Ok(result);
                     }
                     self.current_line += 1;
                     continue;
@@ -1079,6 +1569,14 @@ impl Interpreter {
                     let inner_result = self.execute_tag(&inner_instruction, true)?;
                     // 处理内部指令的结果（不增加行号，因为外层会处理）
                     match inner_result {
+                        TagResult::HostIoPending => {
+                            if let Some(filter) = &mut self.io_filter {
+                                filter.origin = FilterOrigin::DynamicInline;
+                            } else {
+                                self.current_line += 1;
+                            }
+                            return Ok(ExecutionResult::HostIoPending);
+                        }
                         TagResult::Continue => {
                             self.current_line += 1;
                             continue;
@@ -1089,7 +1587,9 @@ impl Interpreter {
                             continue;
                         }
                         TagResult::JumpExternal { file, label } => {
-                            self.jump_to_external_script(&file, &label)?;
+                            if self.jump_to_external_script(&file, &label)? {
+                                return Ok(ExecutionResult::HostIoPending);
+                            }
                             continue;
                         }
                         TagResult::Wait(event) => {
@@ -1123,17 +1623,8 @@ impl Interpreter {
                             }
                         }
                         TagResult::EmitMany(events) => {
-                            for event in events {
-                                let result = self.emit_event(event.clone());
-                                match result {
-                                    CallbackResult::Continue => {}
-                                    CallbackResult::Pause => {
-                                        return Ok(ExecutionResult::Wait(event));
-                                    }
-                                    CallbackResult::Abort => {
-                                        return Err(Error::Aborted);
-                                    }
-                                }
+                            if let Some(result) = self.emit_many(events, false)? {
+                                return Ok(result);
                             }
                             self.current_line += 1;
                             continue;
@@ -1161,16 +1652,9 @@ impl Interpreter {
                                         return_line,
                                     });
                                     if let Some(target_file) = file {
-                                        self.load_external_script(&target_file)?;
-                                        let target_script =
-                                            self.scripts.get(&target_file).ok_or_else(|| {
-                                                Error::ScriptNotFound(target_file.clone())
-                                            })?;
-                                        let target_line = target_script
-                                            .get_label_line(&label)
-                                            .ok_or_else(|| Error::LabelNotFound(label.clone()))?;
-                                        self.current_script = Some(target_file);
-                                        self.current_line = target_line;
+                                        if self.jump_to_external_script(&target_file, &label)? {
+                                            return Ok(ExecutionResult::HostIoPending);
+                                        }
                                     } else {
                                         let script_name =
                                             self.current_script.clone().unwrap_or_default();
@@ -1211,32 +1695,80 @@ impl Interpreter {
     /// 下次 `run()` 重入 `step` 可继续处理。返回 `Some(result)` 表示需立即从 `step`
     /// 返回（暂停或中止），`None` 表示队列已清空、可继续正常执行。
     fn flush_tag_queue(&mut self) -> Result<Option<ExecutionResult>> {
+        if self.pending_host_io().is_some() {
+            return Ok(Some(ExecutionResult::HostIoPending));
+        }
+        if self
+            .io_filter
+            .as_ref()
+            .is_some_and(|filter| filter.origin != FilterOrigin::Queued)
+        {
+            return Ok(None);
+        }
         loop {
+            if self.request_missing_position()? {
+                return Ok(Some(ExecutionResult::HostIoPending));
+            }
+            if !self.loading_lua.is_empty() {
+                return Ok(None);
+            }
             // e:setScriptStack 请求的调用栈重写在此落实——Lua 执行期间只能
             // 记录请求，队列抽干点是回到解释器控制流后的第一个安全时机。
-            self.apply_pending_stack_override()?;
-            let queued = {
-                let mut ctx = self.engine_ctx.lock().unwrap();
-                if ctx.tag_queue.is_empty() {
-                    None
-                } else {
-                    let queued = ctx.tag_queue.remove(0);
-                    if ctx.immediate_tag_count > 0 {
-                        ctx.immediate_tag_count -= 1;
+            let resuming_filter = self.io_filter.as_ref().is_some_and(|filter| {
+                filter.origin == FilterOrigin::Queued && filter.decision.is_some()
+            });
+            let instruction = if resuming_filter {
+                self.io_filter.as_ref().unwrap().instruction.clone()
+            } else {
+                if self.parked_save_queue.is_some() {
+                    if self
+                        .engine_ctx
+                        .lock()
+                        .unwrap()
+                        .pending_stack_override
+                        .is_some()
+                    {
+                        return Err(
+                            self.invalid_save_hook("onSave cannot replace the script stack")
+                        );
                     }
-                    Some(queued)
+                } else {
+                    self.apply_pending_stack_override()?;
+                }
+                if self.pending_host_io().is_some() {
+                    return Ok(Some(ExecutionResult::HostIoPending));
+                }
+                if !self.loading_lua.is_empty() {
+                    return Ok(None);
+                }
+                let queued = {
+                    let mut ctx = self.engine_ctx.lock().unwrap();
+                    if ctx.has_sync_layer_preview {
+                        ctx.has_sync_layer_preview = false;
+                        ctx.callbacks.clear_sync_layer_events();
+                    }
+                    if ctx.tag_queue.is_empty() {
+                        None
+                    } else {
+                        let queued = ctx.tag_queue.remove(0);
+                        if ctx.immediate_tag_count > 0 {
+                            ctx.immediate_tag_count -= 1;
+                        }
+                        Some(queued)
+                    }
+                };
+                let Some((tag, params)) = queued else {
+                    return Ok(None);
+                };
+
+                Instruction {
+                    tag,
+                    params,
+                    line: self.current_line,
                 }
             };
-            let Some((tag, params)) = queued else {
-                return Ok(None);
-            };
 
-            let instruction = Instruction {
-                tag,
-                params,
-                line: self.current_line,
-            };
-
+            #[cfg(feature = "console-diagnostics")]
             if std::env::var("ASB_TRACE_FLUSH").is_ok() {
                 eprintln!(
                     "[flush] tag={} fn={:?} params={:?}",
@@ -1251,12 +1783,25 @@ impl Interpreter {
             // expanded instruction enters the filter boundary. Direct tags
             // queued by a filter still use the low-level path above and do not
             // recursively re-enter the filter.
-            let mut result = self.execute_tag(&instruction, false)?;
-            if let TagResult::Dynamic(inner) = result {
-                result = self.execute_tag(&inner, true)?;
+            let mut result = self.execute_tag(&instruction, resuming_filter)?;
+            if !resuming_filter {
+                if let TagResult::Dynamic(inner) = result {
+                    result = self.execute_tag(&inner, true)?;
+                }
             }
 
+            if self.parked_save_queue.is_some()
+                && !matches!(result, TagResult::Continue | TagResult::HostIoPending)
+            {
+                return Err(self.invalid_save_hook("onSave tag requires scenario dispatch"));
+            }
             match result {
+                TagResult::HostIoPending => {
+                    if let Some(filter) = &mut self.io_filter {
+                        filter.origin = FilterOrigin::Queued;
+                    }
+                    return Ok(Some(ExecutionResult::HostIoPending));
+                }
                 TagResult::Continue => continue,
                 TagResult::Emit(event) | TagResult::Wait(event) => {
                     match self.emit_event(event.clone()) {
@@ -1275,19 +1820,8 @@ impl Interpreter {
                     }
                 }
                 TagResult::EmitMany(events) => {
-                    for event in events {
-                        match self.emit_event(event.clone()) {
-                            CallbackResult::Continue => {}
-                            CallbackResult::Pause => {
-                                self.last_wait_from_queue = true;
-                                self.last_queue_pause_is_wait = matches!(event, Event::Wait { .. });
-                                if self.last_queue_pause_is_wait {
-                                    self.record_queued_wait_checkpoint(&event);
-                                }
-                                return Ok(Some(ExecutionResult::Wait(event)));
-                            }
-                            CallbackResult::Abort => return Err(Error::Aborted),
-                        }
+                    if let Some(result) = self.emit_many(events, true)? {
+                        return Ok(Some(result));
                     }
                     continue;
                 }
@@ -1298,6 +1832,7 @@ impl Interpreter {
                 TagResult::Jump(line) => {
                     self.last_flush_saw_jump = true;
                     self.arrived_by_jump = true;
+                    self.preserve_host_wait_for_queued_jump()?;
                     self.prune_queued_wait_checkpoints_for_jump();
                     self.current_line = line;
                     // 继续抽干剩余标签而非立即返回——排在 jump 之后的 calllua
@@ -1308,8 +1843,11 @@ impl Interpreter {
                 }
                 TagResult::JumpExternal { file, label } => {
                     self.last_flush_saw_jump = true;
+                    self.preserve_host_wait_for_queued_jump()?;
                     self.prune_queued_wait_checkpoints_for_jump();
-                    self.jump_to_external_script(&file, &label)?;
+                    if self.jump_to_external_script(&file, &label)? {
+                        return Ok(Some(ExecutionResult::HostIoPending));
+                    }
                     continue;
                 }
                 TagResult::Call {
@@ -1331,6 +1869,7 @@ impl Interpreter {
                     // `[call]` 缓存系统脚本，return 必须回到紧随其后的
                     // `[calllua system_starting]`，否则 boot 推进不到 title。
                     let return_line = self.current_line;
+                    #[cfg(feature = "console-diagnostics")]
                     if std::env::var("ASB_TRACE_FLUSH").is_ok() {
                         eprintln!(
                             "[flush-call] file={:?} label={} return_line={} return_script={}",
@@ -1356,15 +1895,9 @@ impl Interpreter {
                         deferred,
                     });
                     if let Some(target_file) = file {
-                        self.load_external_script(&target_file)?;
-                        let target_line = self
-                            .scripts
-                            .get(&target_file)
-                            .ok_or_else(|| Error::ScriptNotFound(target_file.clone()))?
-                            .get_label_line(&label)
-                            .ok_or_else(|| Error::LabelNotFound(label.clone()))?;
-                        self.current_script = Some(target_file);
-                        self.current_line = target_line;
+                        if self.jump_to_external_script(&target_file, &label)? {
+                            return Ok(Some(ExecutionResult::HostIoPending));
+                        }
                     } else {
                         let line = self
                             .scripts
@@ -1428,6 +1961,33 @@ impl Interpreter {
         }
     }
 
+    fn emit_many(&mut self, events: Vec<Event>, queued: bool) -> Result<Option<ExecutionResult>> {
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
+            match self.emit_event(event.clone()) {
+                CallbackResult::Continue => {}
+                CallbackResult::Pause => {
+                    if queued {
+                        self.last_wait_from_queue = true;
+                        self.last_queue_pause_is_wait = matches!(event, Event::Wait { .. });
+                        if self.last_queue_pause_is_wait {
+                            self.record_queued_wait_checkpoint(&event);
+                        }
+                    }
+                    if self.resumable_io && events.len() != 0 {
+                        self.deferred_events = Some(DeferredEvents {
+                            remaining: events.collect(),
+                            queued,
+                        });
+                    }
+                    return Ok(Some(ExecutionResult::Wait(event)));
+                }
+                CallbackResult::Abort => return Err(Error::Aborted),
+            }
+        }
+        Ok(None)
+    }
+
     fn emit_event(&mut self, event: Event) -> CallbackResult {
         if matches!(event, Event::ScenarioText { .. }) {
             let mut source = self
@@ -1485,7 +2045,23 @@ impl Interpreter {
             // 空数组：无处可去，忽略（脚本至少要留 1 帧）。
             return Ok(());
         };
-        self.queued_wait_checkpoints.clear();
+        // A restored wait belongs to its saved frame, which onLoad may keep
+        // while rewriting or unwinding helper frames. Discard it only when
+        // that frame or its caller chain is absent from the replacement stack.
+        self.queued_wait_checkpoints.retain(|checkpoint| {
+            checkpoint.allow_queue
+                && frames
+                    .get(checkpoint.stack.len())
+                    .is_some_and(|(file, index)| {
+                        file == &checkpoint.script && *index == checkpoint.line
+                    })
+                && frames
+                    .iter()
+                    .zip(&checkpoint.stack)
+                    .all(|((file, index), frame)| {
+                        file == &frame.script && *index == frame.return_line
+                    })
+        });
         self.active_queued_wait = None;
         self.call_stack = rest
             .iter()
@@ -1499,12 +2075,10 @@ impl Interpreter {
             .lock()
             .unwrap()
             .retain_macro_scopes(self.call_stack.len());
-        if !self.scripts.contains_key(top_file) {
-            self.load_external_script(top_file)?;
-        }
         self.current_script = Some(top_file.clone());
         self.current_line = *top_index;
         self.arrived_by_jump = false;
+        self.ensure_position_script(top_file)?;
         Ok(())
     }
 
@@ -1519,7 +2093,18 @@ impl Interpreter {
         match reason {
             // time 键：与 e:now() 兼容的时间戳（等待截止时刻）。
             WR::Timed { milliseconds, .. } => {
-                let deadline = now_millis_i64().saturating_add(*milliseconds as i64);
+                let now = self
+                    .current_host_wait_start()
+                    .map(|(_, ns)| (ns / 1_000_000) as i64)
+                    .unwrap_or_else(|| {
+                        let environment = self.engine_ctx.lock().unwrap().environment.clone();
+                        environment
+                            .lock()
+                            .unwrap()
+                            .monotonic_ms()
+                            .min(i64::MAX as u64) as i64
+                    });
+                let deadline = now.saturating_add((*milliseconds).min(i64::MAX as u64) as i64);
                 info.insert("time".to_string(), deadline.to_string());
             }
             // scenario=1 等待文本出现缓动；2 等待消失缓动。
@@ -1556,6 +2141,10 @@ impl Interpreter {
         } else {
             return Err(Error::ScriptNotFound(file.to_string()));
         };
+        self.load_macro_bytes(file, &data)
+    }
+
+    fn load_macro_bytes(&mut self, file: &str, data: &[u8]) -> Result<usize> {
         let compiled = data.starts_with(b"ASB\0");
         let script = if compiled {
             if !self.scripts.contains_key(file) {
@@ -1603,8 +2192,8 @@ impl Interpreter {
     ///
     /// docs/spec/macro.md：宏实参自动展开为变量（宏体内 `$param`、
     /// `var_exist target="param"` 都按变量取用）；同时经
-    /// [`MacroRegistry::expand`] 做值参数的文本替换（estimate/cond 表达式
-    /// 除外，见 macro.rs）。展开结果拼上收尾 [return] 构成合成脚本，用
+    /// [`MacroRegistry::expand`] 替换普通值参数，表达式留到执行时求值。
+    /// 展开结果拼上收尾 [return] 构成合成脚本，用
     /// `TagResult::Call` 进入，宏体内 if/endif 与显式 [return] 都按普通
     /// 脚本语义工作。
     fn invoke_macro(
@@ -1700,10 +2289,10 @@ impl Interpreter {
             // 场景脚本中的标签先经过 Artemis tag filter。filter 内通过 e:tag /
             // e:enqueueTag 生成的低层标签属于引擎直接调用，不能再次过滤，否则
             // tags.wait -> enqueueTag{"wait"} 会无限递归。
-            // filter 是 Lua 函数，可能调用 e:getScriptStack——先刷新栈镜像。
-            self.sync_script_state_to_engine();
-            let filter_decision =
-                self.dispatch_lua_tag_filter(&instruction.tag, &instruction.params)?;
+            let filter_decision = self.dispatch_lua_tag_filter(instruction)?;
+            if filter_decision == LuaTagFilterDecision::Pending {
+                return Ok(TagResult::HostIoPending);
+            }
             // A pass-through filter can decorate a registered macro as well
             // as a builtin. Only filter-only tags have no default handler.
             if filter_decision == LuaTagFilterDecision::Consume
@@ -1713,6 +2302,26 @@ impl Interpreter {
             {
                 return Ok(TagResult::Continue);
             }
+        }
+
+        if self.resumable_io
+            && instruction.tag == "file"
+            && instruction.get("command") == Some("delete")
+        {
+            let path = {
+                let variables = self.variables.lock().unwrap();
+                ExpressionEvaluator::new(&variables)
+                    .resolve_param_str(instruction.get("target").unwrap_or_default())?
+            };
+            if path.is_empty() {
+                return Ok(TagResult::Continue);
+            }
+            let mut task = crate::io_continuation::delete_save_task(&self.lua, &path)?;
+            if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
+                self.io_task = Some(task);
+                return Ok(TagResult::HostIoPending);
+            }
+            return Ok(TagResult::Continue);
         }
 
         // calllua 会同步执行 Lua 函数，而该函数可能回调 e:var（再次锁 variables）。
@@ -1757,6 +2366,16 @@ impl Interpreter {
             // e:var（经共享句柄再次锁 variables），持锁会在非可重入 Mutex 上自锁死。
             // Lua 内可能调用 e:getScriptStack / e:getScriptBlock，先刷新栈镜像。
             self.sync_script_state_to_engine();
+            if self.resumable_io {
+                if let Some(mut task) =
+                    crate::io_continuation::IoTask::call(&self.lua, &function_name, &extra_params)?
+                    && task.step(None)? == crate::io_continuation::IoProgress::Waiting
+                {
+                    self.io_task = Some(task);
+                    return Ok(TagResult::HostIoPending);
+                }
+                return Ok(TagResult::Continue);
+            }
             crate::tags::call_lua_function(&self.lua, &function_name, &extra_params)?;
             return Ok(TagResult::Continue);
         }
@@ -1772,6 +2391,10 @@ impl Interpreter {
             };
             if !file.is_empty() {
                 if instruction.tag == "macroadd" {
+                    if self.uses_host_resources() {
+                        self.request_host_resource(&file, HostResourceAction::RegisterMacros)?;
+                        return Ok(TagResult::HostIoPending);
+                    }
                     if let Err(e) = self.load_macro_file(&file) {
                         let ctx = self.engine_ctx.lock().unwrap();
                         ctx.callbacks
@@ -1790,6 +2413,33 @@ impl Interpreter {
         if instruction.tag == "var"
             && let Some(system_raw) = instruction.get("system")
         {
+            if self.resumable_io {
+                let params = {
+                    let variables = self.variables.lock().unwrap();
+                    let evaluator = ExpressionEvaluator::new(&variables);
+                    let system = evaluator.resolve_param_str(system_raw)?;
+                    if matches!(
+                        system.as_str(),
+                        "file_exist" | "file_exists" | "file_crc" | "file_update_time"
+                    ) {
+                        let mut params = HashMap::new();
+                        for (key, value) in &instruction.params {
+                            params.insert(key.clone(), evaluator.resolve_param_str(value)?);
+                        }
+                        Some(params)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(params) = params {
+                    let mut task = crate::io_continuation::file_query_task(&self.lua, &params)?;
+                    if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
+                        self.io_task = Some(task);
+                        return Ok(TagResult::HostIoPending);
+                    }
+                    return Ok(TagResult::Continue);
+                }
+            }
             let resolved = {
                 let variables = self.variables.lock().unwrap();
                 let evaluator = ExpressionEvaluator::new(&variables);
@@ -1930,8 +2580,17 @@ impl Interpreter {
         }
     }
 
-    fn jump_to_external_script(&mut self, file: &str, label: &str) -> Result<()> {
+    fn jump_to_external_script(&mut self, file: &str, label: &str) -> Result<bool> {
+        if !self.scripts.contains_key(file) && self.uses_host_resources() {
+            self.request_host_resource(file, HostResourceAction::EnterLabel(label.into()))?;
+            return Ok(true);
+        }
         self.load_external_script(file)?;
+        self.enter_loaded_script(file, label)?;
+        Ok(false)
+    }
+
+    fn enter_loaded_script(&mut self, file: &str, label: &str) -> Result<()> {
         let target_line = self
             .scripts
             .get(file)
@@ -1943,6 +2602,25 @@ impl Interpreter {
         Ok(())
     }
 
+    fn ensure_position_script(&mut self, file: &str) -> Result<()> {
+        if !self.scripts.contains_key(file) && self.uses_host_resources() {
+            self.request_host_resource(file, HostResourceAction::KeepPosition)
+        } else {
+            self.load_external_script(file)
+        }
+    }
+
+    fn request_missing_position(&mut self) -> Result<bool> {
+        if self.uses_host_resources()
+            && let Some(file) = self.current_script.clone()
+            && !self.scripts.contains_key(&file)
+        {
+            self.request_host_resource(&file, HostResourceAction::KeepPosition)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// 通过 `e:setTagFilter(table)` 注册的表分发标签。
     ///
     /// 游戏自定义标签（如 `msgon`、`delay0`、`btn_click` 等）在
@@ -1952,10 +2630,35 @@ impl Interpreter {
     /// 调用签名与 `calllua` 一致：`func(__engine, param_table)`。
     /// 非零返回值表示脚本已经处理，0/nil 表示继续执行引擎默认处理。
     fn dispatch_lua_tag_filter(
-        &self,
-        tag: &str,
-        params: &HashMap<String, String>,
+        &mut self,
+        instruction: &Instruction,
     ) -> Result<LuaTagFilterDecision> {
+        self.dispatch_lua_tag_filter_inner(instruction, true)
+    }
+
+    fn dispatch_lua_tag_filter_inner(
+        &mut self,
+        instruction: &Instruction,
+        resolve_params: bool,
+    ) -> Result<LuaTagFilterDecision> {
+        if let Some(filter) = &self.io_filter {
+            if filter.instruction.tag != instruction.tag
+                || filter.instruction.params != instruction.params
+            {
+                return Err(Error::RuntimeError {
+                    line: self.current_line,
+                    message: "resumed filter does not match its original tag".into(),
+                });
+            }
+            let decision = filter.decision.ok_or_else(|| Error::RuntimeError {
+                line: self.current_line,
+                message: "filter IO has not completed".into(),
+            })?;
+            self.io_filter = None;
+            return Ok(decision);
+        }
+        let tag = instruction.tag.as_str();
+        let params = &instruction.params;
         // 查找 filter.<tag> 函数，嵌套路径如 tags.msgon 走 Lua 递归解析。
         let func: mlua::Function = {
             let tags: mlua::Table = match self.lua.named_registry_value(TAG_FILTER_REGISTRY_KEY) {
@@ -1984,16 +2687,50 @@ impl Interpreter {
 
         // 构造 param 表
         let param_table = self.lua.create_table()?;
-        {
+        if resolve_params {
             let variables = self.variables.lock().unwrap();
             let evaluator = ExpressionEvaluator::new(&variables);
             for (k, v) in params {
+                if k.starts_with("__art3m1s_") {
+                    continue;
+                }
                 param_table.set(k.as_str(), evaluator.resolve_param_str(v)?)?;
+            }
+        } else {
+            for (k, v) in params {
+                if k.starts_with("__art3m1s_") {
+                    continue;
+                }
+                param_table.set(k.as_str(), v.as_str())?;
             }
         }
 
-        // 获取 engine 对象
+        // A filter may use e:getScriptStack() to locate the source instruction.
+        self.sync_script_state_to_engine();
         let engine: mlua::Value = self.lua.globals().get("__engine")?;
+
+        if self.resumable_io {
+            let args = mlua::MultiValue::from_vec(vec![engine, mlua::Value::Table(param_table)]);
+            let mut task = crate::io_continuation::IoTask::from_function(&self.lua, func, args)?;
+            if task.step(None)? == crate::io_continuation::IoProgress::Waiting {
+                self.io_task = Some(task);
+                self.io_filter = Some(PendingLuaFilter {
+                    instruction: instruction.clone(),
+                    origin: FilterOrigin::Inline,
+                    decision: None,
+                });
+                return Ok(LuaTagFilterDecision::Pending);
+            }
+            let value = task
+                .take_result()
+                .and_then(|values| values.into_iter().next())
+                .unwrap_or(mlua::Value::Nil);
+            return Ok(if lua_filter_consumes(&value) {
+                LuaTagFilterDecision::Consume
+            } else {
+                LuaTagFilterDecision::PassThrough
+            });
+        }
 
         let result: mlua::Value = match engine {
             mlua::Value::UserData(ud) => func.call((ud, param_table)),
@@ -2017,6 +2754,148 @@ impl Interpreter {
     pub fn begin_frame(&mut self) {
         let mut ctx = self.engine_ctx.lock().unwrap();
         ctx.frame_number = ctx.frame_number.saturating_add(1);
+    }
+
+    /// Finish load-time Lua before dispatching a Host event. This never
+    /// drains tags or executes scenario instructions.
+    pub fn prepare_host_handler(&mut self) -> Result<crate::io_continuation::IoProgress> {
+        use crate::io_continuation::IoProgress;
+        if self.pending_host_io().is_some() || self.drive_loading_lua()? {
+            Ok(IoProgress::Waiting)
+        } else {
+            Ok(IoProgress::Completed)
+        }
+    }
+
+    /// Dispatch a registered handler without advancing the scenario. Resume
+    /// a waiting handler with `resume_host_io` before starting another one.
+    pub fn start_host_event_handler(
+        &mut self,
+        event: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<crate::io_continuation::IoProgress> {
+        use crate::io_continuation::{IoProgress, IoTask};
+        self.check_host_handler_ready()?;
+        let handler = self
+            .engine_ctx
+            .lock()
+            .unwrap()
+            .event_handlers
+            .get(event)
+            .cloned();
+        if let Some(handler) = handler {
+            self.sync_script_state_to_engine();
+            if let Some(mut task) = IoTask::call(&self.lua, &handler, params)?
+                && task.step(None)? == IoProgress::Waiting
+            {
+                self.io_task = Some(task);
+                return Ok(IoProgress::Waiting);
+            }
+        }
+        Ok(IoProgress::Completed)
+    }
+
+    fn check_host_handler_ready(&self) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.resumable_io || !self.loading_lua.is_empty() {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "Host event handler requires an initialized resumable interpreter".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Run onSave with the caller's tags and pending stack override parked.
+    pub fn start_host_save_hook(
+        &mut self,
+        file: &str,
+    ) -> Result<crate::io_continuation::IoProgress> {
+        self.check_host_handler_ready()?;
+        if self.parked_save_queue.is_some() {
+            return Err(self.invalid_save_hook("a Host save hook is already active"));
+        }
+        let parked = {
+            let mut ctx = self.engine_ctx.lock().unwrap();
+            ParkedSaveQueue {
+                tags: std::mem::take(&mut ctx.tag_queue),
+                immediate_count: std::mem::take(&mut ctx.immediate_tag_count),
+                stack_override: ctx.pending_stack_override.take(),
+            }
+        };
+        self.parked_save_queue = Some(parked);
+        let result =
+            self.start_host_event_handler("onSave", &HashMap::from([("file".into(), file.into())]));
+        if result.is_err() {
+            self.abort_host_save_hook();
+        }
+        result
+    }
+
+    /// Apply the save hook's own state updates before snapshotting variables.
+    pub fn finish_host_save_hook(&mut self) -> Result<crate::io_continuation::IoProgress> {
+        use crate::io_continuation::IoProgress;
+        if self.parked_save_queue.is_none() {
+            return Err(self.invalid_save_hook("no Host save hook is active"));
+        }
+        let drain = (|| {
+            loop {
+                if self.pending_host_io().is_some() || self.drive_loading_lua()? {
+                    return Ok(Some(ExecutionResult::HostIoPending));
+                }
+                let result = self.flush_tag_queue()?;
+                if result.is_some() || self.loading_lua.is_empty() {
+                    return Ok(result);
+                }
+            }
+        })();
+        match drain {
+            Ok(Some(ExecutionResult::HostIoPending)) => Ok(IoProgress::Waiting),
+            Ok(None) => {
+                self.restore_save_queue();
+                Ok(IoProgress::Completed)
+            }
+            Ok(Some(_)) => {
+                self.abort_host_save_hook();
+                Err(self.invalid_save_hook("onSave interrupted the scenario"))
+            }
+            Err(error) => {
+                self.abort_host_save_hook();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn abort_host_save_hook(&mut self) {
+        if self.parked_save_queue.is_some() {
+            self.clear_host_io();
+            self.variables
+                .lock()
+                .unwrap()
+                .retain_macro_scopes(self.call_stack.len());
+        }
+    }
+
+    fn restore_save_queue(&mut self) {
+        if let Some(parked) = self.parked_save_queue.take() {
+            let mut ctx = self.engine_ctx.lock().unwrap();
+            ctx.tag_queue = parked.tags;
+            ctx.immediate_tag_count = parked.immediate_count;
+            ctx.pending_stack_override = parked.stack_override;
+        }
+    }
+
+    fn invalid_save_hook(&self, message: &str) -> Error {
+        Error::RuntimeError {
+            line: self.current_line,
+            message: message.into(),
+        }
+    }
+
+    /// Script position after acknowledging the event currently held by Host.
+    pub fn position_after_event(&self) -> usize {
+        self.current_line
+            .saturating_add(usize::from(!self.last_wait_from_queue))
     }
 
     /// 触发注册在 `onEnterFrame` 上的每帧回调（Artemis 约定 `e:setEventHandler{
@@ -2191,6 +3070,9 @@ impl Interpreter {
         if self.release_queued_wait() {
             return;
         }
+        if self.deferred_events.is_some() {
+            return;
+        }
         self.current_line = self.current_line.saturating_add(1);
     }
 
@@ -2237,20 +3119,8 @@ impl Interpreter {
         };
         let line = self.current_line;
         let stack = self.call_stack.clone();
-        if self
-            .queued_wait_checkpoints
-            .last()
-            .is_some_and(|checkpoint| {
-                checkpoint.script == script
-                    && checkpoint.line == line
-                    && same_call_stack(&checkpoint.stack, &stack)
-            })
-        {
-            let index = self.queued_wait_checkpoints.len() - 1;
-            self.queued_wait_checkpoints[index].event = event.clone();
-            self.active_queued_wait = Some(index);
-            return;
-        }
+        // A callback can issue its own wait without moving the script PC.
+        // Keep its deferred tags and timing separate from the interrupted wait.
         let (deferred, immediate_count) = {
             let mut ctx = self.engine_ctx.lock().unwrap();
             let deferred = std::mem::take(&mut ctx.tag_queue);
@@ -2265,8 +3135,25 @@ impl Interpreter {
             deferred,
             immediate_count,
             allow_queue: false,
+            host_interrupt: None,
         });
         self.active_queued_wait = Some(self.queued_wait_checkpoints.len() - 1);
+    }
+
+    fn preserve_host_wait_for_queued_jump(&mut self) -> Result<()> {
+        // An inline Host handler can jump to a helper that ends in [return].
+        // Give that helper a return frame at the interrupted wait.
+        if self.queued_wait_checkpoints.last().is_some_and(|checkpoint| {
+            checkpoint
+                .host_interrupt
+                .is_some_and(|host| host.allow_helper_return)
+                && self.current_script.as_deref() == Some(checkpoint.script.as_str())
+                && self.current_line == checkpoint.line
+                && same_call_stack(&self.call_stack, &checkpoint.stack)
+        }) {
+            self.push_inline_event_frame()?;
+        }
+        Ok(())
     }
 
     fn prune_queued_wait_checkpoints_for_jump(&mut self) {
@@ -2276,7 +3163,10 @@ impl Interpreter {
             // follow-up helpers jump through another script.  Keep that
             // checkpoint until the helper returns to the saved PC; ordinary
             // queued waits still follow the stack-depth pruning rule.
-            .retain(|checkpoint| checkpoint.allow_queue || checkpoint.stack.len() < depth);
+            .retain(|checkpoint| {
+                (checkpoint.allow_queue && checkpoint.host_interrupt.is_none())
+                    || checkpoint.stack.len() < depth
+            });
         self.active_queued_wait = None;
     }
 
@@ -2315,6 +3205,10 @@ impl Interpreter {
         Arc::clone(&self.variables)
     }
 
+    pub fn set_host_query_hooks(&mut self, hooks: crate::tags::var_handler::HostQueryHooks) {
+        self.variables.lock().unwrap().set_host_query_hooks(hooks);
+    }
+
     /// 设置上报给脚本的机种串覆盖（None/空串清除，回到 `platform`）。
     /// 对运行中的解释器立即生效，下次 `var system="os"` 即返回新值。
     pub fn set_reported_os(&mut self, reported: Option<String>) {
@@ -2331,40 +3225,60 @@ impl Interpreter {
     ///
     /// 使用方解析 system.ini 后，直接将 BOOT 对应的脚本路径传入此方法即可。
     pub fn boot(&mut self, script: &str) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.scripts.contains_key(script) && self.uses_host_resources() {
+            self.set_start_position(script, 0);
+            return self.request_host_resource(script, HostResourceAction::Boot);
+        }
         self.load_external_script(script)?;
+        self.finish_boot(script)
+    }
 
+    fn finish_boot(&mut self, script: &str) -> Result<()> {
         // 默认宏定义文件（docs/spec/macro.md：宏写在 macro.iet；其他文件用
         // macroadd 标签追加）。项目没有该文件属正常情况，静默忽略。
         if !self.macro_files.contains_key("macro.iet") {
+            if self.uses_host_resources() {
+                return self.request_host_resource(
+                    "macro.iet",
+                    HostResourceAction::BootMacros(script.into()),
+                );
+            }
             let _ = self.load_macro_file("macro.iet");
         }
+        self.position_boot(script)
+    }
 
+    fn position_boot(&mut self, script: &str) -> Result<()> {
         let script_obj = self.scripts.get(script).unwrap();
-        let start_label = if script_obj.get_label_line("main").is_some() {
-            "main"
-        } else if script_obj.get_label_line("start").is_some() {
-            "start"
-        } else if script_obj.get_label_line("_start").is_some() {
-            "_start"
-        } else {
-            // 从文件开头
-            self.current_script = Some(script.to_string());
-            self.current_line = 0;
-            self.call_stack.clear();
-            self.queued_call_barriers.clear();
-            self.queued_wait_checkpoints.clear();
-            self.active_queued_wait = None;
-            self.variables.lock().unwrap().retain_macro_scopes(0);
-            self.arrived_by_jump = false;
+        if self.uses_host_resources() && !script_obj.labels.values().any(|&line| line == 0) {
+            // A BOOT preamble can initialize the project before its first label.
+            self.set_start_position(script, 0);
             return Ok(());
-        };
+        }
+        let start_label =
+            if self.uses_host_resources() && script_obj.get_label_line("top").is_some() {
+                "top"
+            } else if script_obj.get_label_line("main").is_some() {
+                "main"
+            } else if script_obj.get_label_line("start").is_some() {
+                "start"
+            } else if script_obj.get_label_line("_start").is_some() {
+                "_start"
+            } else {
+                // 从文件开头
+                self.set_start_position(script, 0);
+                return Ok(());
+            };
 
         self.start(script, start_label)
     }
 
     /// 恢复变量状态（用于读档）
-    pub fn restore_variables(&mut self, store: VariableStore) {
-        *self.variables.lock().unwrap() = store;
+    pub fn restore_variables(&mut self, mut store: VariableStore) {
+        let mut current = self.variables.lock().unwrap();
+        store.restore_runtime_services(&current);
+        *current = store;
     }
 
     /// 加载存档后恢复解释器执行位置。
@@ -2375,6 +3289,7 @@ impl Interpreter {
         line: usize,
         stack: Vec<CallFrame>,
     ) -> Result<()> {
+        self.clear_host_io();
         self.current_script = Some(script.to_string());
         self.current_line = line;
         self.call_stack = stack;
@@ -2399,7 +3314,79 @@ impl Interpreter {
             .retain_macro_scopes(self.call_stack.len());
         self.arrived_by_jump = false;
         // 重新加载目标脚本并定位到当前行
-        self.load_external_script(script)?;
+        self.ensure_position_script(script)?;
+        Ok(())
+    }
+
+    /// Validate the bytes and position before replacing a resumable scenario.
+    /// Load-time Lua is scheduled after the saved position has been installed.
+    pub fn restore_position_from_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        line: usize,
+        stack: Vec<CallFrame>,
+    ) -> Result<()> {
+        self.check_io_idle()?;
+        let last_line = stack
+            .iter()
+            .filter(|frame| frame.script == name)
+            .map(|frame| frame.return_line)
+            .fold(line, usize::max);
+        let script = self.prepare_host_restore_script(name, data, last_line)?;
+        self.restore_position_with_host_scripts(name, line, stack, vec![script])
+    }
+
+    /// Decode a saved script and validate all requested positions without running Lua.
+    pub fn prepare_host_restore_script(
+        &self,
+        name: &str,
+        data: &[u8],
+        line: usize,
+    ) -> Result<Script> {
+        if !self.resumable_io {
+            return Err(Error::RuntimeError {
+                line,
+                message: "restoring Host file bytes requires resumable IO".into(),
+            });
+        }
+        let script = self.parse_file(name, data)?;
+        if line > script.len() {
+            return Err(Error::RuntimeError {
+                line,
+                message: "save position is beyond the script".into(),
+            });
+        }
+        Ok(script)
+    }
+
+    /// Install prepared files with the saved position, then schedule their load-time Lua.
+    pub fn restore_position_with_host_scripts(
+        &mut self,
+        name: &str,
+        line: usize,
+        stack: Vec<CallFrame>,
+        scripts: Vec<Script>,
+    ) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.resumable_io {
+            return Err(Error::RuntimeError {
+                line,
+                message: "restoring Host scripts requires resumable IO".into(),
+            });
+        }
+        if !self.scripts.contains_key(name) && !scripts.iter().any(|script| script.name == name) {
+            return Err(Error::ScriptNotFound(name.into()));
+        }
+        let mut loaded = Vec::with_capacity(scripts.len());
+        for script in scripts {
+            loaded.push(script.name.clone());
+            self.insert_script(script.name.clone(), script);
+        }
+        self.restore_position(name, line, stack)?;
+        for script in loaded {
+            self.run_lua_blocks_at_load(&script)?;
+        }
         Ok(())
     }
 
@@ -2423,6 +3410,50 @@ impl Interpreter {
     ) {
         let mut ctx = self.engine_ctx.lock().unwrap();
         ctx.tag_queue.extend(tags);
+    }
+
+    /// Park the current wait before appending Host-dispatched tags. Returning
+    /// to this position re-emits the wait without executing its instruction.
+    /// `start` is the Host frame ID and monotonic nanoseconds when the wait began.
+    /// Lua callbacks can jump to a helper that returns to the original wait.
+    pub fn park_wait_for_host_dispatch(
+        &mut self,
+        event: &Event,
+        start: Option<(u64, u64)>,
+        allow_helper_return: bool,
+    ) -> Result<()> {
+        self.check_io_idle()?;
+        if !self.resumable_io || self.current_script.is_none() || self.deferred_events.is_some() {
+            return Err(Error::RuntimeError {
+                line: self.current_line,
+                message: "cannot interrupt the current script wait".into(),
+            });
+        }
+        if !self.last_wait_from_queue {
+            self.current_line = self.current_line.saturating_add(1);
+        }
+        // Reuse the checkpoint only when parking the wait it already represents.
+        if !(self.last_wait_from_queue && self.last_queue_pause_is_wait)
+            || self.active_queued_wait.is_none()
+        {
+            self.record_queued_wait_checkpoint(event);
+        }
+        let checkpoint = &mut self.queued_wait_checkpoints[self.active_queued_wait.unwrap()];
+        checkpoint.allow_queue = true;
+        checkpoint.host_interrupt = Some(HostWaitTiming {
+            start,
+            allow_helper_return,
+        });
+        Ok(())
+    }
+
+    /// The original clock anchor of the wait re-emitted by the last step.
+    pub fn current_host_wait_start(&self) -> Option<(u64, u64)> {
+        if !self.last_wait_from_queue || !self.last_queue_pause_is_wait {
+            return None;
+        }
+        let checkpoint = self.queued_wait_checkpoints.get(self.active_queued_wait?)?;
+        checkpoint.host_interrupt?.start
     }
 
     /// Restore a click/key wait whose script PC already points at the next line.
@@ -2471,6 +3502,7 @@ impl Interpreter {
             deferred: Vec::new(),
             immediate_count: 0,
             allow_queue: true,
+            host_interrupt: None,
         });
         self.active_queued_wait = Some(self.queued_wait_checkpoints.len() - 1);
         self.mark_queued_input_wait();
@@ -2758,6 +3790,127 @@ mod tests {
     }
 
     #[test]
+    fn hosted_helper_jump_returns_to_the_interrupted_wait() {
+        let mut it = Interpreter::try_new_hosted(InterpreterConfig::default()).unwrap();
+        it.load_script("story", "*main\n[stop]\n[var name=after_wait data=1]\n")
+            .unwrap();
+        it.load_script(
+            "helper",
+            "*menu\n[wait time=250]\n[var name=opened data=1]\n[return]\n",
+        )
+        .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.start("story", "main").unwrap();
+        let ExecutionResult::Wait(stop) = it.step().unwrap() else {
+            panic!("expected the story to stop");
+        };
+        it.park_wait_for_host_dispatch(&stop, Some((4, 10)), true)
+            .unwrap();
+        it.append_queued_tags(vec![(
+            "jump".into(),
+            HashMap::from([
+                ("file".into(), "helper".into()),
+                ("label".into(), "menu".into()),
+            ]),
+        )]);
+        assert!(matches!(
+            it.step().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Timed { milliseconds: 250, .. }
+            })
+        ));
+        assert!(it.get_variable("opened").is_none());
+        it.advance_line();
+        assert!(matches!(
+            it.step().unwrap(),
+            ExecutionResult::Wait(Event::Wait { reason: WaitReason::Stop { .. } })
+        ));
+        assert_eq!(it.get_variable("opened"), Some(Value::Int(1)));
+        assert!(it.get_variable("after_wait").is_none());
+        assert!(it.call_stack().is_empty());
+        assert_eq!(it.current_host_wait_start(), Some((4, 10)));
+    }
+
+    #[test]
+    fn hosted_callback_wait_keeps_the_wait_at_the_same_script_position() {
+        let mut it = Interpreter::try_new_hosted(InterpreterConfig::default()).unwrap();
+        it.load_script("story", "*main\n[stop]\n[var name=left_menu data=1]\n")
+            .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } | Event::Flip => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.start("story", "main").unwrap();
+        let ExecutionResult::Wait(menu) = it.step().unwrap() else {
+            panic!("expected the menu wait");
+        };
+        it.park_wait_for_host_dispatch(&menu, Some((4, 10)), true)
+            .unwrap();
+        it.lua()
+            .load(
+                r#"
+                __engine:tag{'flip'}
+                __engine:enqueueTag{'wait', time=20}
+                __engine:enqueueTag{'var', name='preview_finished', data=1}
+                "#,
+            )
+            .exec()
+            .unwrap();
+        assert!(matches!(
+            it.step().unwrap(),
+            ExecutionResult::Wait(Event::Flip)
+        ));
+        it.advance_line();
+        let ExecutionResult::Wait(
+            preview @ Event::Wait {
+                reason:
+                    WaitReason::Timed {
+                        milliseconds: 20, ..
+                    },
+            },
+        ) = it.step().unwrap()
+        else {
+            panic!("expected the preview wait");
+        };
+        assert_eq!(it.current_host_wait_start(), None);
+        it.park_wait_for_host_dispatch(&preview, Some((5, 20)), true)
+            .unwrap();
+        it.append_queued_tags(vec![(
+            "var".into(),
+            HashMap::from([
+                ("name".into(), "updated_option".into()),
+                ("data".into(), "1".into()),
+            ]),
+        )]);
+        assert!(matches!(
+            it.step().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Timed {
+                    milliseconds: 20,
+                    ..
+                }
+            })
+        ));
+        assert_eq!(it.get_variable("updated_option"), Some(Value::Int(1)));
+        assert_eq!(it.get_variable("preview_finished"), None);
+        assert_eq!(it.current_host_wait_start(), Some((5, 20)));
+
+        it.advance_line();
+        assert!(matches!(
+            it.step().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
+        assert_eq!(it.get_variable("preview_finished"), Some(Value::Int(1)));
+        assert_eq!(it.get_variable("left_menu"), None);
+        assert_eq!(it.current_host_wait_start(), Some((4, 10)));
+    }
+
+    #[test]
     fn load_restored_click_wait_runs_onload_follow_up_then_holds() {
         let mut it = Interpreter::new(InterpreterConfig::default());
         it.load_script(
@@ -2821,6 +3974,125 @@ mod tests {
 
         it.advance_line();
         it.run().unwrap();
+        assert_eq!(it.get_variable("after_wait"), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn load_restored_click_wait_survives_onload_stack_rewrites() {
+        for (onload, helper_command, helper_entered, helper_finished) in [
+            ("e:setScriptStack(e:getScriptStack())", "", None, None),
+            (
+                "e:tag{'call', file='helper', label='main'}; e:tag{'calllua', ['function']='rewrite'}",
+                "",
+                Some(Value::Int(1)),
+                Some(Value::Int(1)),
+            ),
+            (
+                "e:tag{'call', file='helper', label='main'}",
+                "[calllua function=rewrite unwind=1]",
+                Some(Value::Int(1)),
+                None,
+            ),
+        ] {
+            let mut it = Interpreter::new(InterpreterConfig::default());
+            it.load_script("caller", "*main\n[stop]\n").unwrap();
+            it.load_script(
+                "story",
+                "*main\n[wait input=1]\n[@]\n[var name=after_wait data=1]\n[stop]\n",
+            )
+            .unwrap();
+            it.load_script(
+                "helper",
+                &format!(
+                    "*main\n[var name=helper_entered data=1]\n{helper_command}\n[var name=helper_finished data=1]\n[return]\n"
+                ),
+            )
+            .unwrap();
+            it.lua()
+                .load(format!(
+                    r#"
+                    function restore(e) {onload} end
+                    function rewrite(e, p)
+                        local frames = e:getScriptStack()
+                        if p.unwind == "1" then table.remove(frames) end
+                        e:setScriptStack(frames)
+                    end
+                    __engine:setEventHandler{{onLoad="restore"}}
+                    "#
+                ))
+                .exec()
+                .unwrap();
+            it.set_callback(|event| match event {
+                Event::Wait { .. } => CallbackResult::Pause,
+                _ => CallbackResult::Continue,
+            });
+            it.restore_position(
+                "story",
+                2,
+                vec![super::CallFrame {
+                    script: "caller".into(),
+                    return_line: 0,
+                }],
+            )
+            .unwrap();
+            it.hold_queued_input_wait();
+            it.fire_load_handler().unwrap();
+            it.flush_pending_tags().unwrap();
+
+            assert!(matches!(
+                it.run().unwrap(),
+                ExecutionResult::Wait(Event::Wait {
+                    reason: WaitReason::Generic
+                })
+            ));
+            assert_eq!(it.current_script(), Some("story"));
+            assert_eq!(it.current_line(), 2);
+            assert_eq!(it.get_variable("helper_entered"), helper_entered);
+            assert_eq!(it.get_variable("helper_finished"), helper_finished);
+            assert!(it.get_variable("after_wait").is_none());
+
+            it.advance_line();
+            it.run().unwrap();
+            assert_eq!(it.get_variable("after_wait"), Some(Value::Int(1)));
+        }
+    }
+
+    #[test]
+    fn load_restored_click_wait_is_dropped_when_onload_replaces_the_saved_stack() {
+        let mut it = Interpreter::new(InterpreterConfig::default());
+        it.load_script(
+            "story",
+            "*main\n[wait input=1]\n[@]\n*resume\n[var name=after_wait data=1]\n[stop]\n",
+        )
+        .unwrap();
+        it.load_script("replacement", "*main\n[jump file=story label=resume]\n")
+            .unwrap();
+        it.lua()
+            .load(
+                r#"
+                function restore(e)
+                    e:setScriptStack{{file="replacement", index=0}}
+                end
+                __engine:setEventHandler{onLoad="restore"}
+                "#,
+            )
+            .exec()
+            .unwrap();
+        it.set_callback(|event| match event {
+            Event::Wait { .. } => CallbackResult::Pause,
+            _ => CallbackResult::Continue,
+        });
+        it.restore_position("story", 2, Vec::new()).unwrap();
+        it.hold_queued_input_wait();
+        it.fire_load_handler().unwrap();
+        it.flush_pending_tags().unwrap();
+
+        assert!(matches!(
+            it.run().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Stop { .. }
+            })
+        ));
         assert_eq!(it.get_variable("after_wait"), Some(Value::Int(1)));
     }
 
@@ -3613,6 +4885,87 @@ mod tests {
     }
 
     #[test]
+    fn scenario_text_runs_through_print_tag_filter_and_skips_empty_filtered_print() {
+        let mut interpreter = filtered_interpreter(
+            r#"
+                local filter = {}
+                function filter.lang(e, p)
+                    e:tag{"var", name="printlang.target", data=p["0"]}
+                    return 1
+                end
+                filter["/lang"] = function(e)
+                    e:tag{"var", name="printlang.target", data="0"}
+                    return 1
+                end
+                function filter.print(e, p)
+                    local lang = e:var("g.language")
+                    local target = e:var("printlang.target")
+                    if target ~= "0" then
+                        p[target] = p.data
+                        if p[lang] == nil then
+                            p.data = nil
+                        else
+                            p.data = p[lang]
+                        end
+                    end
+                    p[1] = "print"
+                    e:tag(p)
+                    return 1
+                end
+                __engine:setTagFilter(filter)
+            "#,
+            "*main\n[var name=\"g.language\" data=\"cn\"]\n[lang ja]「日本語」[/lang]\n[lang en]\"English line\"[/lang]\n[lang cn]「中文台词」[/lang]\n[lang cn]$500 'literal'[/lang]\n",
+        );
+
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = std::sync::Arc::clone(&emitted);
+        interpreter.set_callback(move |event| {
+            if let Event::ScenarioText { content, .. } = event {
+                captured.lock().unwrap().push(content);
+            }
+            CallbackResult::Continue
+        });
+
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Completed
+        ));
+        assert_eq!(
+            *emitted.lock().unwrap(),
+            vec!["「中文台词」".to_string(), "$500 'literal'".to_string()]
+        );
+    }
+
+    #[test]
+    fn bare_text_filter_observes_its_current_script_index() {
+        let mut interpreter = filtered_interpreter(
+            r#"
+                __engine:setTagFilter({
+                    caption = function(e)
+                        local stack = e:getScriptStack()
+                        caption_index = stack[#stack].index
+                        return 0
+                    end,
+                    print = function(e)
+                        local stack = e:getScriptStack()
+                        print_index = stack[#stack].index
+                        return 0
+                    end,
+                })
+            "#,
+            "*main\n[caption data=header]\nBare scenario text\n",
+        );
+        assert!(matches!(
+            interpreter.run().unwrap(),
+            ExecutionResult::Completed
+        ));
+        let globals = interpreter.lua().globals();
+        let caption: usize = globals.get("caption_index").unwrap();
+        let print: usize = globals.get("print_index").unwrap();
+        assert_eq!(print, caption + 1);
+    }
+
+    #[test]
     fn tag_filter_can_replace_wt0_with_queued_wait() {
         let mut interpreter = filtered_interpreter(
             r#"
@@ -4151,10 +5504,11 @@ mod tests {
             .load("return __engine:getScriptWaitReason().time")
             .eval()
             .unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now: i64 = interpreter
+            .lua()
+            .load("return __engine:now()")
+            .eval()
+            .unwrap();
         assert!(
             (time - now).abs() < 10_000,
             "time 应是 now+500ms 附近的时间戳: time={time} now={now}"
@@ -4337,7 +5691,10 @@ mod tests {
         let writes = writes.lock().unwrap();
         assert_eq!(
             writes.as_slice(),
-            [("save/test.bin".to_string(), b"A12".to_vec())]
+            [
+                ("save/test.bin".to_string(), Vec::new()),
+                ("save/test.bin".to_string(), b"A12".to_vec())
+            ]
         );
     }
 

@@ -15,6 +15,77 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
+type MetalTexture = std::ptr::NonNull<std::ffi::c_void>;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) struct MetalEffectDraw<'a> {
+    pub command: &'a crate::draw::DrawCommand,
+    pub inputs: [Option<MetalTexture>; 3],
+}
+
+#[cfg(target_os = "macos")]
+struct MetalTextureViews {
+    gl: Rc<glow::Context>,
+    views: Vec<glow::Texture>,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalTextureViews {
+    fn new(gl: &Rc<glow::Context>) -> Self {
+        Self {
+            gl: Rc::clone(gl),
+            views: Vec::new(),
+        }
+    }
+
+    unsafe fn import<const N: usize>(
+        &mut self,
+        context: &dyn GLPlatformContext,
+        handles: [Option<MetalTexture>; N],
+    ) -> Result<[Option<TextureId>; N], String> {
+        let mut ids = [None; N];
+        unsafe {
+            let previous = self.gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let result = handles
+                .into_iter()
+                .zip(&mut ids)
+                .try_for_each(|(handle, id)| {
+                    if let Some(handle) = handle {
+                        let texture = context.import_metal_texture(handle)?;
+                        self.views.push(texture);
+                        *id = Some(TextureId(texture.0.get().into()));
+                        for wrap in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                            self.gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                wrap,
+                                glow::CLAMP_TO_EDGE as i32,
+                            );
+                        }
+                    }
+                    Ok::<(), String>(())
+                });
+            self.gl.bind_texture(glow::TEXTURE_2D, previous);
+            result?;
+        }
+        Ok(ids)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalTextureViews {
+    fn drop(&mut self) {
+        if !self.views.is_empty() {
+            unsafe {
+                self.gl.finish();
+                for texture in self.views.drain(..) {
+                    self.gl.delete_texture(texture);
+                }
+            }
+        }
+    }
+}
+
 /// Reference OpenGL/ANGLE backend.
 ///
 /// This object owns every GL-specific runtime resource: context, persistent
@@ -42,19 +113,159 @@ pub struct GlBackend {
 }
 
 impl GlBackend {
+    /// Configure the optional program cache while this context is current.
+    pub fn set_glsl_cache(&mut self, directory: &std::path::Path) -> bool {
+        self.renderer.binary_cache = super::binary_cache::Cache::open(&self.gl, directory);
+        self.renderer.binary_cache.is_some()
+    }
+
+    /// Prepare a program for exact source bytes while this context is current.
+    pub fn prepare_glsl(&mut self, source: &[u8]) -> Result<(), String> {
+        self.renderer.prepare_glsl(source)
+    }
+
+    /// Sample an existing Metal texture in this ANGLE context without copying its pixels.
+    /// Waits for the GL reads before returning the texture to its producer.
+    ///
+    /// # Safety
+    /// The handle must point to a live Metal texture on ANGLE's device. The
+    /// producer must finish writing before entry. Keep this context current and
+    /// use the sampled texture ID only inside `draw`.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn with_metal_texture<T>(
+        &mut self,
+        handle: std::ptr::NonNull<std::ffi::c_void>,
+        draw: impl FnOnce(&mut Self, TextureId) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut textures = MetalTextureViews::new(&self.gl);
+        let [id] = unsafe { textures.import(self.platform_context.as_ref(), [Some(handle)])? };
+        draw(self, id.unwrap())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    pub(crate) fn contains_shader(&self, name: &str) -> bool {
+        self.shader_ids.contains_key(name)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    pub(crate) unsafe fn draw_metal_effects(
+        &mut self,
+        target: MetalTexture,
+        stage: Extent2D,
+        extent: Extent2D,
+        draws: &[MetalEffectDraw<'_>],
+        damage: Option<[f32; 4]>,
+    ) -> Result<(), (usize, String)> {
+        self.set_native_surface(NativeSurface {
+            kind: NativeSurfaceKind::AppleMetalTexture,
+            handle: target.as_ptr(),
+            extent,
+        })
+        .map_err(|error| (0, error))?;
+        let result = (|| {
+            self.platform_context
+                .bind_external_surface()
+                .map_err(|error| (0, error))?;
+            self.renderer.set_stage_size(stage.width, stage.height);
+            let mut textures = MetalTextureViews::new(&self.gl);
+            for (index, draw) in draws.iter().enumerate() {
+                self.draw_imported_effect(&mut textures, draw, extent, damage)
+                    .map_err(|error| (index, error))?;
+            }
+            Ok(())
+        })();
+        self.clear_native_surface();
+        result
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn draw_imported_effect(
+        &self,
+        textures: &mut MetalTextureViews,
+        draw: &MetalEffectDraw<'_>,
+        extent: Extent2D,
+        damage: Option<[f32; 4]>,
+    ) -> Result<(), String> {
+        let [fore, mask, user] =
+            unsafe { textures.import(self.platform_context.as_ref(), draw.inputs)? };
+        let mut command = draw.command.clone();
+        command.texture = fore.ok_or("missing Metal effect foreground")?;
+        let effect = command.shader.as_mut().ok_or("missing GLSL effect")?;
+        effect.mask_texture = mask;
+        effect.user_texture = user;
+        self.renderer.draw_into_metal(
+            &command,
+            (extent.width as i32, extent.height as i32),
+            damage,
+        )
+    }
+
     pub fn new(config: platform::GfxBackend, width: u32, height: u32) -> Result<Self, String> {
         let (gl, platform_context, effective_backend) =
             platform::create_offscreen_context(config, width, height)?;
-        let (framebuffer, framebuffer_texture) = unsafe {
-            platform::create_fbo_target(&gl, width as i32, height as i32)
-                .map_err(|error| format!("FBO: {error}"))?
-        };
         let profile = match effective_backend {
             platform::GfxBackend::Cgl => ShaderProfile::GlCore330,
             platform::GfxBackend::Angle(_) => ShaderProfile::Gles300,
         };
-        let renderer = GlRenderer::new(gl.clone(), width, height, profile)
-            .map_err(|error| format!("创建渲染器失败: {error}"))?;
+        Self::from_context(gl, platform_context, profile, width, height, None)
+    }
+
+    /// Creates an offscreen GLES 3 context using the Host's ANGLE/Metal libraries.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn new_host_angle(
+        directory: &std::path::Path,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let (gl, context, previous) =
+            platform::create_host_angle_context(directory, width, height)?;
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        if !renderer.contains("ANGLE Metal Renderer") {
+            context.restore(previous);
+            return Err(format!("ANGLE selected an unexpected renderer: {renderer}"));
+        }
+        Self::from_context(
+            gl,
+            context,
+            ShaderProfile::Gles300,
+            width,
+            height,
+            Some(previous),
+        )
+    }
+
+    /// Creates an offscreen GLES 3 context using the system EGL libraries.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn new_host_egl(width: u32, height: u32) -> Result<Self, String> {
+        let (gl, context, previous) = platform::create_host_egl_context(width, height)?;
+        Self::from_context(
+            gl,
+            context,
+            ShaderProfile::Gles300,
+            width,
+            height,
+            Some(previous),
+        )
+    }
+
+    fn from_context(
+        gl: Rc<glow::Context>,
+        platform_context: Box<dyn GLPlatformContext>,
+        profile: ShaderProfile,
+        width: u32,
+        height: u32,
+        previous: Option<SavedGlContext>,
+    ) -> Result<Self, String> {
+        let resources = (|| {
+            let renderer = GlRenderer::new(gl.clone(), width, height, profile)?;
+            let (framebuffer, texture) =
+                unsafe { platform::create_fbo_target(&gl, width as i32, height as i32)? };
+            Ok::<_, String>((renderer, framebuffer, texture))
+        })();
+        if let Some(previous) = previous {
+            platform_context.restore(previous);
+        }
+        let (renderer, framebuffer, framebuffer_texture) = resources?;
         let textures = GlTextureProvider::new(gl.clone(), profile);
         let main_target = RenderTarget {
             id: RenderTargetId::from_opaque(framebuffer.0.get() as u64),
@@ -80,6 +291,16 @@ impl GlBackend {
             next_video_handle: 1,
             platform_context,
         })
+    }
+
+    fn shader_id(&mut self, name: &str) -> ShaderId {
+        if let Some(id) = self.shader_ids.get(name).copied() {
+            return id;
+        }
+        let id = ShaderId::from_opaque(self.next_shader_id);
+        self.next_shader_id = self.next_shader_id.wrapping_add(1).max(1);
+        self.shader_ids.insert(name.to_owned(), id);
+        id
     }
 
     fn remember_video_name(&mut self, name: &str) -> ExternalTextureHandle {
@@ -423,6 +644,10 @@ impl GpuBackend for GlBackend {
         RenderRegion::Full
     }
 
+    fn render_with_clear_color(&mut self, frame: &DrawList, color: [f32; 4]) -> RenderRegion {
+        self.renderer.render_with_clear_color(frame, color)
+    }
+
     fn render_damage(&mut self, frame: &DrawList, damage: [f32; 4]) -> RenderRegion {
         self.renderer.render_damage(frame, damage)
     }
@@ -607,7 +832,10 @@ impl GpuBackend for GlBackend {
         let damage = if surface.kind == NativeSurfaceKind::AndroidNativeWindow {
             None
         } else {
-            damage
+            damage.map(|rect| {
+                let extent = self.main_target.desc.extent;
+                crate::post_process::expand_antialias_damage(rect, extent, extent)
+            })
         };
         self.platform_context.bind_external_surface()?;
         if let Err(error) = self.renderer.present_texture(
@@ -633,13 +861,18 @@ impl GpuBackend for GlBackend {
         self.renderer
             .register_hlsl_shader(name, source)
             .map_err(|error| crate::backend::ShaderCompileError::new(name, error))?;
-        if let Some(id) = self.shader_ids.get(name).copied() {
-            return Ok(id);
-        }
-        let id = ShaderId::from_opaque(self.next_shader_id);
-        self.next_shader_id = self.next_shader_id.wrapping_add(1).max(1);
-        self.shader_ids.insert(name.to_owned(), id);
-        Ok(id)
+        Ok(self.shader_id(name))
+    }
+
+    fn register_glsl_shader(
+        &mut self,
+        name: &str,
+        source: &[u8],
+    ) -> Result<ShaderId, crate::backend::ShaderCompileError> {
+        self.renderer
+            .register_glsl_shader(name, source)
+            .map_err(|error| crate::backend::ShaderCompileError::new(name, error))?;
+        Ok(self.shader_id(name))
     }
 
     fn unregister_shader(&mut self, name: &str) -> bool {
@@ -730,7 +963,7 @@ fn validate_block_data(name: &str, extent: Extent2D, bytes: &[u8]) -> Result<(),
 
 impl Drop for GlBackend {
     fn drop(&mut self) {
-        if self.platform_context.make_current() {
+        if self.platform_context.make_current_for_drop() {
             unsafe {
                 self.gl.delete_framebuffer(self.framebuffer);
                 if let Some(texture) = NonZeroU32::new(self.main_target.color.0 as u32) {

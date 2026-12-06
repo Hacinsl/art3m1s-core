@@ -31,17 +31,33 @@ pub(super) fn program(name: &str) -> Option<ShaderProgramSource> {
 }
 
 const SPRITE_VERTEX_BODY: &str = r#"
-layout(location = 0) in vec2 a_pos;   // unit quad 0..1
-layout(location = 1) in vec2 a_uv;
+#if __VERSION__ < 130
+#define ART_VERTEX_IN attribute
+#define ART_VERTEX_OUT varying
+#else
+#define ART_VERTEX_IN in
+#define ART_VERTEX_OUT out
+#endif
+ART_VERTEX_IN vec2 a_pos;   // unit quad 0..1
+ART_VERTEX_IN vec2 a_uv;
 
 uniform mat3 u_projection;  // stage pixels -> NDC
 uniform mat3 u_transform;   // layer world transform in stage pixels
 uniform vec2 u_size;        // drawn quad size in pixels
+uniform vec2 u_stage_size;
 uniform vec2 u_uv_offset;   // normalized UV origin
 uniform vec2 u_uv_scale;    // normalized UV span
 
-out vec2 v_uv;
-out vec2 v_model_position;
+ART_VERTEX_OUT vec2 v_uv;
+ART_VERTEX_OUT vec2 v_model_position;
+#ifdef GL_ES
+#define ART_COORD_PRECISION mediump
+#else
+#define ART_COORD_PRECISION
+#endif
+ART_VERTEX_OUT ART_COORD_PRECISION vec2 resultCoord;
+ART_VERTEX_OUT ART_COORD_PRECISION vec2 resultCoord0;
+ART_VERTEX_OUT ART_COORD_PRECISION vec2 resultCoord1;
 
 void main() {
     vec2 local = a_pos * u_size;
@@ -49,6 +65,9 @@ void main() {
     vec3 ndc = u_projection * vec3(world.xy, 1.0);
     gl_Position = vec4(ndc.xy, 0.0, 1.0);
     v_uv = u_uv_offset + a_uv * u_uv_scale;
+    resultCoord = v_uv;
+    resultCoord0 = world.xy / u_stage_size;
+    resultCoord1 = v_uv;
     v_model_position = a_pos;
 }
 "#;
@@ -64,6 +83,8 @@ uniform vec3 u_multiply;
 uniform int u_grayscale;
 uniform int u_negative;
 uniform int u_emote_enabled;
+uniform int u_present_antialias;
+uniform vec4 u_sample_rect;
 uniform vec4 u_emote_uv_rect;
 uniform vec4 u_emote_color_tl;
 uniform vec4 u_emote_color_tr;
@@ -73,8 +94,51 @@ uniform int u_emote_blend_mode;
 uniform vec4 u_emote_clip_rect;
 uniform vec3 u_emote_wipe;
 
+vec4 sample_sprite() {
+    vec4 rect = u_sample_rect;
+    if (!all(greaterThan(rect.zw, rect.xy))) {
+        return texture(u_sampler, v_uv);
+    }
+    vec2 size = vec2(textureSize(u_sampler, 0));
+    vec2 dx = dFdx(v_uv);
+    vec2 dy = dFdy(v_uv);
+    vec2 inset = min(0.5 / size, (rect.zw - rect.xy) * 0.5);
+    vec2 lo = rect.xy + inset;
+    vec2 hi = max(lo, rect.zw - inset);
+    int nx = int(clamp(ceil(length(dx * size) - 0.001), 1.0, 4.0));
+    int ny = int(clamp(ceil(length(dy * size) - 0.001), 1.0, 4.0));
+    vec4 color = vec4(0.0);
+    for (int y = 0; y < ny; ++y) {
+        for (int x = 0; x < nx; ++x) {
+            vec2 uv = v_uv + dx * ((float(x) + 0.5) / float(nx) - 0.5)
+                           + dy * ((float(y) + 0.5) / float(ny) - 0.5);
+            color += textureLod(u_sampler, clamp(uv, lo, hi), 0.0);
+        }
+    }
+    return color / float(nx * ny);
+}
+
 void main() {
-    vec4 c = texture(u_sampler, v_uv);
+    vec4 c = sample_sprite();
+    if (u_present_antialias != 0) {
+        vec2 texel = 1.0 / vec2(textureSize(u_sampler, 0));
+        const vec4 luma = vec4(0.299, 0.587, 0.114, 0.25);
+        vec2 dx = vec2(texel.x, 0.0);
+        vec2 dy = vec2(0.0, texel.y);
+        vec2 gradient = vec2(
+            dot(texture(u_sampler, v_uv + dx) - texture(u_sampler, v_uv - dx), luma),
+            dot(texture(u_sampler, v_uv + dy) - texture(u_sampler, v_uv - dy), luma));
+        float major = max(abs(gradient.x), abs(gradient.y));
+        float minor = min(abs(gradient.x), abs(gradient.y));
+        if (major >= 0.08 && minor >= major * 0.2) {
+            vec2 offset = gradient * texel * (0.5 / major);
+            vec4 sides = textureLod(u_sampler, v_uv + offset, 0.0) +
+                         textureLod(u_sampler, v_uv - offset, 0.0);
+            c = c * 0.5 + sides * 0.25;
+        }
+        frag_color = c;
+        return;
+    }
     if (u_emote_enabled != 0) {
         if (v_model_position.x < u_emote_clip_rect.x ||
             v_model_position.y < u_emote_clip_rect.y ||
@@ -134,6 +198,7 @@ void main() {
 /// progress=1 时旧帧完全消失。
 const RULE_TRANS_FRAGMENT_BODY: &str = r#"
 in vec2 v_uv;
+in vec2 v_model_position;
 out vec4 frag_color;
 
 uniform sampler2D u_texture_fore;
@@ -145,7 +210,7 @@ uniform float vague;
 
 void main() {
     vec4 c = texture(u_texture_fore, v_uv);
-    float rule = texture(u_texture_mask, v_uv).r;
+    float rule = texture(u_texture_mask, v_model_position).r;
     float v = max(vague, 1.0 / 255.0);
     float t = progress * (1.0 + v) - v;
     float keep = smoothstep(t, t + v, rule);
@@ -162,11 +227,13 @@ out vec4 frag_color;
 uniform sampler2D u_texture_fore;
 uniform sampler2D u_texture_mask;
 uniform float alpha;
+uniform float invertMask;
 uniform vec3 colorMultiply;
 
 void main() {
     vec4 c = texture(u_texture_fore, v_uv);
-    float mask_alpha = alpha * texture(u_texture_mask, v_uv).a;
+    float coverage = texture(u_texture_mask, v_uv).a;
+    float mask_alpha = alpha * mix(coverage, 1.0 - coverage, invertMask);
     // Group targets store premultiplied RGB. A mask must scale RGB and alpha
     // together so the result stays premultiplied for the final group blend.
     c.rgb *= colorMultiply * mask_alpha;

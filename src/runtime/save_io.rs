@@ -1,51 +1,12 @@
 use super::CoreRuntime;
 use crate::backend::{TextureData, TextureDesc};
-use crate::save::AudioSnapshot;
+use crate::save::read_history::AREAD_FILE;
+use crate::save::system::{
+    SAVEG_FILE, SYSTEM_FILE, apply_persistent_variables, persistent_system_snapshot,
+};
+use crate::save::{AUTOSAVE_FILE, AudioSnapshot};
 use image::ImageEncoder;
 use std::collections::HashMap;
-
-/// `syssave()`（无 file 的 `[save]`）落盘的全局域文件名。
-const SAVEG_FILE: &str = "saveg.dat";
-/// `syssave()` 落盘的系统域文件名。
-const SYSTEM_FILE: &str = "system.dat";
-/// [autosave] 自动保存的存档文件名。
-const AUTOSAVE_FILE: &str = "__Autosave.dat";
-/// 已读记录（alreadyread）持久化文件名。跨会话保留，使"已读跳过"有意义。
-const AREAD_FILE: &str = "aread.dat";
-
-/// System variables that are part of the persistent user configuration.
-///
-/// Artemis exposes a single `s.*` namespace for both user-adjustable settings
-/// and values computed from the current runtime.  `iter_system()` therefore
-/// cannot be serialized wholesale: values such as `s.status.*`,
-/// `s.current_message_layer`, screen dimensions and paths describe the active
-/// session and must be re-created by the new runtime. Even writable values
-/// such as `s.http.cancel` and `s.backlog.annotation` are operation-scoped,
-/// so persistence is an explicit property rather than an inference from
-/// writability or from a particular game's script.
-///
-/// The translated copy of `system_variables` in `example/docs` predates
-/// `s.enablemaximizedwindow`; the upstream Japanese specification lists it as
-/// writable, and existing projects use it to retain the Windows maximize
-/// policy.  Keep it here even though most projects never set it.
-fn is_persistent_system_variable(name: &str) -> bool {
-    matches!(
-        name,
-        "bgmvol" | "sevol" | "videovol" | "automodewait" | "enablemaximizedwindow"
-    ) || name
-        .strip_prefix("segain.")
-        .is_some_and(|id| !id.is_empty())
-}
-
-fn persistent_system_snapshot(
-    store: &asb_interpreter::VariableStore,
-) -> HashMap<String, asb_interpreter::Value> {
-    store
-        .iter_system()
-        .filter(|(name, _)| is_persistent_system_variable(name))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
 
 #[derive(Clone)]
 pub(super) struct ScreenshotBuffer {
@@ -229,16 +190,8 @@ impl CoreRuntime {
                     continue;
                 }
             };
-            let prefix = if is_global { "g." } else { "s." };
             let total = map.len();
-            let mut loaded = 0;
-            for (k, v) in map {
-                if !is_global && !is_persistent_system_variable(&k) {
-                    continue;
-                }
-                loaded += 1;
-                self.interpreter.set_variable(&format!("{prefix}{k}"), v);
-            }
+            let loaded = apply_persistent_variables(&mut self.interpreter, map, is_global);
             crate::core_info!(
                 "[runtime] sysload 已读回 {} ({} 项{})",
                 path,
@@ -315,11 +268,11 @@ impl CoreRuntime {
         data.restore(&mut self.interpreter)
             .map_err(|e| format!("恢复存档状态失败: {e:?}"))?;
 
-        // Bind the saved input wait before onLoad can enter a different script
-        // frame. Holding it afterwards would suspend the onLoad child instead.
+        // Bind the saved wait before onLoad can enter a helper script.
+        // Otherwise the checkpoint captures the helper's PC and suspends it.
         let waiting = match data.waiting_for_input {
             Some(value) => value,
-            None => saved_position_resumes_input_wait(&self.interpreter),
+            None => crate::save::saved_position_resumes_input_wait(&self.interpreter),
         };
         if waiting {
             self.interpreter.hold_queued_input_wait();
@@ -367,9 +320,8 @@ impl CoreRuntime {
 
         self.pending_message_text = data.message_text.clone();
         if waiting {
-            // Saved click-waits snapshot the PC after the queued `@`/`[wait]`.
-            // Hold that wait so onLoad follow-up can run, then stop before the
-            // message macro's post-wait cleanup (rp / text_erase) executes.
+            // Keep the saved message pending while onLoad follow-up runs,
+            // then stop before the message macro's post-wait cleanup.
             self.pending_load_resume = Some(super::PendingLoadResume {
                 script: data.current_script.clone(),
                 line: data.current_line,
@@ -389,7 +341,6 @@ impl CoreRuntime {
             data.call_stack.len(),
             waiting
         );
-        self.timeline_reset = true;
         Ok(())
     }
 
@@ -457,6 +408,7 @@ impl CoreRuntime {
     /// state：0=引擎退出前、1=切到后台（iOS/Android）、2=回到前台。
     /// [autosave allow=1] 时在退出/切后台时自动保存。
     pub fn notify_lifecycle(&mut self, state: i32) {
+        let _host_scope = self.host.enter();
         match state {
             0 | 1 => {
                 if self.control.autosave_allow == 1 {
@@ -576,41 +528,6 @@ impl CoreRuntime {
 /// 文档：type 0..2 与 trans 标签 type 同值（0=瞬切、1=交叉淡化、2=规则图转场，
 /// load 无 rule 参数故 2 退化为淡化）；缺省不执行转场。时长/输入用 trans 的
 /// 缺省值（time 缺省由合成器决定，input=1 允许输入跳过）。
-fn saved_position_resumes_input_wait(interpreter: &asb_interpreter::Interpreter) -> bool {
-    let Some(name) = interpreter.current_script() else {
-        return false;
-    };
-    let Some(script) = interpreter.get_script(name) else {
-        return false;
-    };
-    let line = interpreter.current_line();
-    if instruction_is_input_wait(script.get_instruction(line)) {
-        return true;
-    }
-    if line == 0 {
-        return false;
-    }
-    instruction_is_input_wait(script.get_instruction(line - 1))
-}
-
-fn instruction_is_input_wait(instruction: Option<&asb_interpreter::Instruction>) -> bool {
-    let Some(instruction) = instruction else {
-        return false;
-    };
-    match instruction.tag.as_str() {
-        "@" | "wt" | "s" | "clickwait" => true,
-        "wait" => {
-            let timed = instruction.get("time").is_some();
-            let input = instruction.get("input");
-            if timed && input == Some("0") {
-                return false;
-            }
-            input != Some("0")
-        }
-        _ => false,
-    }
-}
-
 fn load_transition_event(trans_type: Option<i32>) -> Option<asb_interpreter::Event> {
     let trans_type = trans_type?;
     if !(0..=2).contains(&trans_type) {
@@ -624,30 +541,6 @@ fn load_transition_event(trans_type: Option<i32>) -> Option<asb_interpreter::Eve
         vague: None,
         input: 1,
     })
-}
-
-/// 规范化 system.ini 的 SAVEPATH 为沙箱内的逻辑相对子目录前缀。
-///
-/// 原值可能是 Windows 风格（含反斜杠、盘符、CSIDL 特殊文件夹名），桌面/移动端都
-/// 不能直接当文件系统路径用。这里：反斜杠转正斜杠、去掉首尾分隔符、剔除
-/// `..`/盘符等危险段，得到一个干净的相对前缀；为空则退回 `save`。物理落盘基准由
-/// 宿主（Flutter）解析到应用沙箱目录。
-pub(super) fn sanitize_savepath(raw: Option<&str>) -> String {
-    let raw = raw.map(|s| s.trim()).unwrap_or("");
-    if raw.is_empty() {
-        return "save".to_string();
-    }
-    let normalized = raw.replace('\\', "/");
-    let cleaned: Vec<&str> = normalized
-        .split('/')
-        .map(|seg| seg.trim())
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.ends_with(':'))
-        .collect();
-    if cleaned.is_empty() {
-        "save".to_string()
-    } else {
-        cleaned.join("/")
-    }
 }
 
 fn normalize_relative_path(path: &str) -> Option<String> {
@@ -735,11 +628,90 @@ fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        ScreenshotBuffer, encode_png_rgba, is_persistent_system_variable, load_transition_event,
-        persistent_system_snapshot, qualify_save_path, resize_screenshot_rgba, sanitize_savepath,
-        saved_position_resumes_input_wait,
+        ScreenshotBuffer, encode_png_rgba, load_transition_event, persistent_system_snapshot,
+        qualify_save_path, resize_screenshot_rgba,
     };
+    use crate::save::saved_position_resumes_input_wait;
+    use crate::save::system::is_persistent_system_variable;
     use asb_interpreter::{Interpreter, InterpreterConfig};
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    ))]
+    #[test]
+    #[ignore = "requires a native GPU"]
+    fn load_wait_stays_on_saved_frame_when_onload_calls_a_helper() {
+        use asb_interpreter::{Event, ExecutionResult, Value, event::WaitReason};
+
+        let mut runtime =
+            super::CoreRuntime::create(64, 64, crate::backend::BackendSelection::PlatformDefault)
+                .unwrap();
+        runtime
+            .interpreter
+            .load_script(
+                "story",
+                "*main\n[wait input=1]\n[@]\n[var name=after_wait data=1]\n[stop]\n",
+            )
+            .unwrap();
+        runtime
+            .interpreter
+            .load_script(
+                "helper",
+                "*main\n[var name=onload_helper data=1]\n[return]\n",
+            )
+            .unwrap();
+        runtime.interpreter.start("story", "main").unwrap();
+        runtime
+            .interpreter
+            .restore_position("story", 2, Vec::new())
+            .unwrap();
+        let mut saved = crate::save::SaveData::from_interpreter(&runtime.interpreter);
+        saved.waiting_for_input = Some(true);
+        let resources = crate::host_files::HostResources::new();
+        resources
+            .set_override("save/probe.dat", serde_json::to_vec(&saved).unwrap())
+            .unwrap();
+        runtime.set_resources(resources);
+        runtime
+            .interpreter
+            .lua()
+            .load(
+                r#"
+                function restore(e, p)
+                    e:tag{"call", file="helper", label="main"}
+                end
+                __engine:setEventHandler{onLoad="restore"}
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        runtime.handle_load_game("probe.dat", None).unwrap();
+        assert!(matches!(
+            runtime.interpreter.run().unwrap(),
+            ExecutionResult::Wait(Event::Wait {
+                reason: WaitReason::Generic
+            })
+        ));
+        assert_eq!(
+            runtime.interpreter.get_variable("onload_helper"),
+            Some(Value::Int(1))
+        );
+        assert_eq!(runtime.interpreter.current_script(), Some("story"));
+        assert_eq!(runtime.interpreter.current_line(), 2);
+        assert!(runtime.interpreter.get_variable("after_wait").is_none());
+
+        runtime.interpreter.advance_line();
+        runtime.interpreter.run().unwrap();
+        assert_eq!(
+            runtime.interpreter.get_variable("after_wait"),
+            Some(Value::Int(1))
+        );
+    }
 
     #[test]
     fn legacy_saves_resume_wait_when_pc_is_after_a_queued_click_wait() {
@@ -794,11 +766,14 @@ mod tests {
     #[test]
     fn savepath_from_ini_is_sanitized() {
         assert_eq!(
-            sanitize_savepath(Some(r"Citrus\\hokeloli")),
+            crate::save::sanitize_savepath(Some(r"Citrus\\hokeloli")),
             "Citrus/hokeloli"
         );
-        assert_eq!(sanitize_savepath(Some("../bad/save")), "bad/save");
-        assert_eq!(sanitize_savepath(None), "save");
+        assert_eq!(
+            crate::save::sanitize_savepath(Some("../bad/save")),
+            "bad/save"
+        );
+        assert_eq!(crate::save::sanitize_savepath(None), "save");
     }
 
     #[test]

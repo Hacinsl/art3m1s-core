@@ -1,9 +1,8 @@
 //! Callback-free host event transport and state.
 //!
 //! Event queues and host state live behind an opaque [`HostEvents`] handle.
-//! Logs and media/UI commands originate from process-wide core code, so they
-//! are routed to the currently enabled handle; no native-to-Dart callback is
-//! retained.
+//! Isolated handles remain bound to their runtime. Legacy v1 handles use the
+//! process-wide active route. Neither transport retains native-to-Dart callbacks.
 
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -52,6 +51,7 @@ struct FontLists {
 }
 
 struct HostEventsInner {
+    legacy_route: bool,
     enabled: AtomicBool,
     window_state: AtomicI32,
     translation_enabled: AtomicBool,
@@ -61,8 +61,9 @@ struct HostEventsInner {
 }
 
 impl HostEventsInner {
-    fn new() -> Self {
+    fn new(legacy_route: bool) -> Self {
         Self {
+            legacy_route,
             enabled: AtomicBool::new(false),
             window_state: AtomicI32::new(0),
             translation_enabled: AtomicBool::new(false),
@@ -119,8 +120,48 @@ pub struct HostEvents {
 impl HostEvents {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(HostEventsInner::new()),
+            inner: Arc::new(HostEventsInner::new(true)),
         }
+    }
+
+    pub fn new_isolated() -> Self {
+        let events = Self {
+            inner: Arc::new(HostEventsInner::new(false)),
+        };
+        events.set_enabled(true);
+        events
+    }
+
+    pub fn poll_events(&self, output: &mut [u8]) -> (usize, u32) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        let mut written = 0usize;
+        let mut count = 0u32;
+        while let Some(event) = queue.events.front() {
+            let required = EVENT_HEADER_SIZE.saturating_add(event.payload.len());
+            if written.saturating_add(required) > output.len() {
+                break;
+            }
+            let event = queue.events.pop_front().unwrap();
+            let payload_len = event.payload.len() as u32;
+            // Fixed little-endian wire format; the event stream must parse
+            // identically on any host regardless of native byte order.
+            let mut header = [0u8; EVENT_HEADER_SIZE];
+            header[0..4].copy_from_slice(&EVENT_VERSION.to_le_bytes());
+            header[4..8].copy_from_slice(&event.kind.to_le_bytes());
+            header[8..16].copy_from_slice(&event.sequence.to_le_bytes());
+            header[16..20].copy_from_slice(&payload_len.to_le_bytes());
+            header[20..24].copy_from_slice(&event.aux.to_le_bytes());
+            output[written..written + header.len()].copy_from_slice(&header);
+            written += EVENT_HEADER_SIZE;
+            output[written..written + event.payload.len()].copy_from_slice(&event.payload);
+            written += event.payload.len();
+            count = count.saturating_add(1);
+        }
+        (written, count)
+    }
+
+    pub(crate) fn clear_pending(&self) {
+        self.inner.queue.lock().unwrap().events.clear();
     }
 
     pub fn enabled(&self) -> bool {
@@ -135,8 +176,10 @@ impl HostEvents {
             queue.next_sequence = 1;
             queue.dropped = 0;
             drop(queue);
-            activate(self);
-        } else {
+            if self.inner.legacy_route {
+                activate(self);
+            }
+        } else if self.inner.legacy_route {
             deactivate(self);
         }
     }
@@ -273,51 +316,13 @@ fn deactivate(events: &HostEvents) {
     }
 }
 
-fn active_events() -> Option<HostEvents> {
+pub(crate) fn legacy_active_events() -> Option<HostEvents> {
     let mut active = ACTIVE_HOST_EVENTS.lock().unwrap();
     let events = active.as_ref().and_then(Weak::upgrade);
     if events.is_none() {
         *active = None;
     }
     events.map(|inner| HostEvents { inner })
-}
-
-pub fn enabled() -> bool {
-    active_events().is_some_and(|events| events.enabled())
-}
-
-pub fn push_log(level: &str, message: &str) {
-    if let Some(events) = active_events() {
-        events.push_log(level, message);
-    }
-}
-
-pub fn push_media(kind: &str, payload_json: &str) {
-    if let Some(events) = active_events() {
-        events.push_media(kind, payload_json);
-    }
-}
-
-pub fn push_ui(kind: &str, payload_json: &str) {
-    if let Some(events) = active_events() {
-        events.push_ui(kind, payload_json);
-    }
-}
-
-pub fn query_font_list(monospace: bool, vertical: bool) -> Option<Vec<String>> {
-    active_events().and_then(|events| events.query_font_list(monospace, vertical))
-}
-
-pub fn query_window_state() -> Option<(bool, bool)> {
-    active_events().and_then(|events| events.query_window_state())
-}
-
-pub fn text_replacement(source: &str) -> Option<String> {
-    active_events().and_then(|events| events.text_replacement(source))
-}
-
-pub fn text_translation_enabled() -> bool {
-    active_events().is_some_and(|events| events.text_translation_enabled())
 }
 
 fn parse_font_list(bytes: &[u8]) -> Vec<String> {
@@ -337,11 +342,11 @@ unsafe fn events_ref<'a>(events: *mut HostEvents) -> Option<&'a HostEvents> {
     }
 }
 
-pub unsafe extern "C" fn art3m1s_host_events_create() -> *mut HostEvents {
+pub(crate) unsafe extern "C" fn art3m1s_host_events_create() -> *mut HostEvents {
     Box::into_raw(Box::new(HostEvents::new()))
 }
 
-pub unsafe extern "C" fn art3m1s_host_events_destroy(events: *mut HostEvents) {
+pub(crate) unsafe extern "C" fn art3m1s_host_events_destroy(events: *mut HostEvents) {
     if let Some(events) = unsafe { events_ref(events) } {
         deactivate(events);
     }
@@ -350,19 +355,22 @@ pub unsafe extern "C" fn art3m1s_host_events_destroy(events: *mut HostEvents) {
     }
 }
 
-pub unsafe extern "C" fn art3m1s_host_events_enable_v1(events: *mut HostEvents, enabled: i32) {
+pub(crate) unsafe extern "C" fn art3m1s_host_events_enable_v1(
+    events: *mut HostEvents,
+    enabled: i32,
+) {
     if let Some(events) = unsafe { events_ref(events) } {
         events.set_enabled(enabled != 0);
     }
 }
 
-pub unsafe extern "C" fn art3m1s_host_events_next_v1(events: *mut HostEvents) -> usize {
+pub(crate) unsafe extern "C" fn art3m1s_host_events_next_v1(events: *mut HostEvents) -> usize {
     unsafe { events_ref(events) }
         .map(HostEvents::next_event_bytes)
         .unwrap_or(0)
 }
 
-pub unsafe extern "C" fn art3m1s_poll_events_v1(
+pub(crate) unsafe extern "C" fn art3m1s_poll_events_v1(
     events: *mut HostEvents,
     output: *mut u8,
     capacity: usize,
@@ -374,49 +382,19 @@ pub unsafe extern "C" fn art3m1s_poll_events_v1(
     let Some(events) = (unsafe { events_ref(events) }) else {
         return 0;
     };
-    if output.is_null() || capacity == 0 {
+    if output.is_null() || capacity == 0 || capacity > isize::MAX as usize {
         return 0;
     }
 
-    let mut queue = events.inner.queue.lock().unwrap();
-    let mut written = 0usize;
-    let mut count = 0u32;
-    while let Some(event) = queue.events.front() {
-        let required = EVENT_HEADER_SIZE.saturating_add(event.payload.len());
-        if written.saturating_add(required) > capacity {
-            break;
-        }
-        let event = queue.events.pop_front().unwrap();
-        let payload_len = event.payload.len() as u32;
-        // Fixed little-endian wire format; the event stream must parse
-        // identically on any host regardless of native byte order.
-        let mut header = [0u8; EVENT_HEADER_SIZE];
-        header[0..4].copy_from_slice(&EVENT_VERSION.to_le_bytes());
-        header[4..8].copy_from_slice(&event.kind.to_le_bytes());
-        header[8..16].copy_from_slice(&event.sequence.to_le_bytes());
-        header[16..20].copy_from_slice(&payload_len.to_le_bytes());
-        header[20..24].copy_from_slice(&event.aux.to_le_bytes());
-        unsafe {
-            std::ptr::copy_nonoverlapping(header.as_ptr(), output.add(written), header.len());
-        }
-        written += EVENT_HEADER_SIZE;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                event.payload.as_ptr(),
-                output.add(written),
-                event.payload.len(),
-            );
-        }
-        written += event.payload.len();
-        count = count.saturating_add(1);
-    }
+    let output = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
+    let (written, count) = events.poll_events(output);
     if !out_count.is_null() {
         unsafe { *out_count = count };
     }
     written
 }
 
-pub unsafe extern "C" fn art3m1s_set_font_list_v1(
+pub(crate) unsafe extern "C" fn art3m1s_set_font_list_v1(
     events: *mut HostEvents,
     monospace: i32,
     vertical: i32,
@@ -438,13 +416,13 @@ pub unsafe extern "C" fn art3m1s_set_font_list_v1(
     1
 }
 
-pub unsafe extern "C" fn art3m1s_set_window_state_v1(events: *mut HostEvents, flags: i32) {
+pub(crate) unsafe extern "C" fn art3m1s_set_window_state_v1(events: *mut HostEvents, flags: i32) {
     if let Some(events) = unsafe { events_ref(events) } {
         events.set_window_state(flags);
     }
 }
 
-pub unsafe extern "C" fn art3m1s_set_text_replacements_v1(
+pub(crate) unsafe extern "C" fn art3m1s_set_text_replacements_v1(
     events: *mut HostEvents,
     data: *const u8,
     len: usize,
@@ -473,7 +451,7 @@ pub unsafe extern "C" fn art3m1s_set_text_replacements_v1(
     1
 }
 
-pub unsafe extern "C" fn art3m1s_set_text_translation_enabled_v1(
+pub(crate) unsafe extern "C" fn art3m1s_set_text_translation_enabled_v1(
     events: *mut HostEvents,
     enabled: i32,
 ) {
@@ -482,7 +460,7 @@ pub unsafe extern "C" fn art3m1s_set_text_translation_enabled_v1(
     }
 }
 
-pub unsafe extern "C" fn art3m1s_clear_host_state_v1(events: *mut HostEvents) {
+pub(crate) unsafe extern "C" fn art3m1s_clear_host_state_v1(events: *mut HostEvents) {
     if let Some(events) = unsafe { events_ref(events) } {
         events.clear_host_state();
     }
@@ -541,20 +519,20 @@ mod tests {
 
     #[test]
     fn font_window_and_text_state_are_available_without_callbacks() {
+        use crate::host::{HostSession, TextInjectResult};
+
         let _guard = TEST_LOCK.lock().unwrap();
         let events = reset();
+        let legacy = HostSession::legacy();
         let fonts = b"Font A\nFont B";
         assert_eq!(
             unsafe { art3m1s_set_font_list_v1(ptr(&events), 0, 0, fonts.as_ptr(), fonts.len()) },
             1
         );
-        assert_eq!(
-            events.query_font_list(false, false),
-            Some(vec!["Font A".to_string(), "Font B".to_string()])
-        );
+        assert_eq!(legacy.query_font_list(false, false), ["Font A", "Font B"]);
 
         unsafe { art3m1s_set_window_state_v1(ptr(&events), 0b11) };
-        assert_eq!(events.query_window_state(), Some((true, true)));
+        assert_eq!(legacy.query_window_state(), (true, true));
 
         let replacements = br#"{"hello":"translated","bad":1}"#;
         assert_eq!(
@@ -568,12 +546,20 @@ mod tests {
             1
         );
         assert_eq!(
-            events.text_replacement("hello").as_deref(),
-            Some("translated")
+            legacy.text_injection("hello"),
+            TextInjectResult::Replaced("translated".into())
         );
-        assert_eq!(events.text_replacement("bad"), None);
+        assert_eq!(legacy.text_injection("bad"), TextInjectResult::Unchanged);
         unsafe { art3m1s_set_text_translation_enabled_v1(ptr(&events), 1) };
-        assert!(events.text_translation_enabled());
+        assert_eq!(legacy.text_injection("missing"), TextInjectResult::Pending);
+
+        let isolated = HostSession::new();
+        assert_eq!(isolated.query_window_state(), (false, false));
+        assert!(isolated.query_font_list(false, false).is_empty());
+        assert_eq!(
+            isolated.text_injection("hello"),
+            TextInjectResult::Unchanged
+        );
     }
 
     #[test]
@@ -600,11 +586,16 @@ mod tests {
     fn enabled_handle_routes_process_events_without_sharing_queue() {
         let _guard = TEST_LOCK.lock().unwrap();
         let first = reset();
-        push_log("I", "first");
+        let isolated = crate::host::HostSession::new();
+        {
+            let _scope = isolated.enter();
+            crate::host::HostSession::legacy().log("I", "first");
+        }
+        assert_eq!(isolated.events().next_event_bytes(), 0);
         assert_eq!(first.next_event_bytes(), EVENT_HEADER_SIZE + "first".len());
 
         let second = reset();
-        push_log("I", "second");
+        crate::ffi::log("I", "second");
         assert_eq!(first.next_event_bytes(), EVENT_HEADER_SIZE + "first".len());
         assert_eq!(
             second.next_event_bytes(),
@@ -612,7 +603,7 @@ mod tests {
         );
 
         second.set_enabled(false);
-        push_log("I", "dropped");
+        crate::ffi::log("I", "dropped");
         assert_eq!(
             second.next_event_bytes(),
             EVENT_HEADER_SIZE + "second".len()

@@ -12,23 +12,21 @@ use ffmpeg::media::Type;
 use ffmpeg::software::{resampling, scaling};
 use ffmpeg::{ChannelLayout, Error, Packet, Rational};
 use ffmpeg_next as ffmpeg;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::ptr;
 use std::sync::{
-    Arc, LazyLock,
+    Arc, Once,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
 const AVIO_BUFFER_SIZE: usize = 64 * 1024;
+const HOST_MAX_PIXELS: i64 = 16 * 1024 * 1024;
 
-static INIT: LazyLock<Result<(), String>> = LazyLock::new(|| {
-    ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
-    ffmpeg::init().map_err(|error| format!("FFmpeg initialization failed: {error}"))
-});
+static INIT: Once = Once::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoStreamInfo {
@@ -77,7 +75,7 @@ impl SourceIoState {
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::Acquire))
         {
-            return Err("media operation cancelled".to_string());
+            return Err("media operation cancelled".into());
         }
         let read = self.source.read_at(self.offset.max(0) as u64, output)?;
         self.offset = self.offset.saturating_add(read as i64);
@@ -146,10 +144,17 @@ struct OwnedAvio(*mut ffmpeg::ffi::AVIOContext);
 
 impl Drop for OwnedAvio {
     fn drop(&mut self) {
-        // Custom AVIO is not released by avformat_close_input. The input is
-        // dropped first, while its source and custom IO buffer are still alive.
         unsafe { free_avio(self.0) };
     }
+}
+
+fn initialize() {
+    INIT.call_once(|| {
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
+        if let Err(error) = ffmpeg::init() {
+            eprintln!("ffmpeg-next initialization failed: {error}");
+        }
+    });
 }
 
 fn duration_from_stream(stream: &ffmpeg::format::stream::Stream<'_>) -> Duration {
@@ -165,12 +170,8 @@ fn duration_from_stream(stream: &ffmpeg::format::stream::Stream<'_>) -> Duration
     Duration::from_micros(micros.clamp(0, u64::MAX as i128) as u64)
 }
 
-fn frame_rate(stream: &ffmpeg::format::stream::Stream<'_>) -> Option<(u32, u32)> {
-    let rate = stream.avg_frame_rate();
-    if rate.numerator() <= 0 || rate.denominator() <= 0 {
-        return None;
-    }
-    Some((rate.numerator() as u32, rate.denominator() as u32))
+fn valid_rate(rate: Rational) -> bool {
+    rate.numerator() > 0 && rate.denominator() > 0
 }
 
 fn pts_micros(pts: Option<i64>, time_base: Rational) -> Option<i64> {
@@ -184,18 +185,17 @@ fn pts_micros(pts: Option<i64>, time_base: Rational) -> Option<i64> {
 }
 
 pub struct FfmpegVideoDecoder {
-    input: format::context::Input,
+    source: SourceInput,
     decoder: ffmpeg::decoder::Video,
     rgba_scaler: scaling::Context,
     yuv_scaler: Option<scaling::Context>,
     stream_index: usize,
     time_base: Rational,
+    timestamp_origin_us: i64,
     frame_rate: Option<Rational>,
     info: VideoStreamInfo,
+    theora_hold_end_us: Option<u64>,
     eof: bool,
-    _source: Box<Arc<dyn MediaSource>>,
-    _avio: OwnedAvio,
-    _io_state: Box<SourceIoState>,
 }
 
 unsafe impl Send for FfmpegVideoDecoder {}
@@ -209,10 +209,42 @@ impl std::fmt::Debug for FfmpegVideoDecoder {
     }
 }
 
-impl FfmpegVideoDecoder {
-    pub fn open(source: Arc<dyn MediaSource>) -> Result<Self, String> {
-        INIT.clone()?;
-        let source_box = Box::new(Arc::clone(&source));
+struct SourceInput {
+    // The demuxer must close before its custom IO.
+    input: format::context::Input,
+    _avio: OwnedAvio,
+    _io_state: Box<SourceIoState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demux {
+    Auto,
+    Legacy,
+    Matroska,
+}
+
+impl Demux {
+    fn whitelist(self) -> Option<&'static CStr> {
+        match self {
+            Self::Auto => None,
+            Self::Legacy => Some(c"asf,avi,ogg"),
+            Self::Matroska => Some(c"matroska,webm"),
+        }
+    }
+}
+
+impl SourceInput {
+    fn timeline_start_us(&self) -> i64 {
+        let start = unsafe { (*self.input.as_ptr()).start_time };
+        if start == ffmpeg::ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            start
+        }
+    }
+
+    fn open(source: Arc<dyn MediaSource>, demux: Demux) -> Result<Self, String> {
+        initialize();
         let mut io_state = Box::new(SourceIoState {
             source,
             offset: 0,
@@ -248,16 +280,38 @@ impl FfmpegVideoDecoder {
         unsafe {
             (*format).pb = avio;
             (*format).flags |= ffmpeg::ffi::AVFMT_FLAG_CUSTOM_IO;
+            if demux != Demux::Auto {
+                (*format).io_open = Some(reject_secondary_io);
+            }
         }
 
+        let mut options = ptr::null_mut();
+        if let Some(whitelist) = demux.whitelist() {
+            let result = unsafe {
+                ffmpeg::ffi::av_dict_set(
+                    &mut options,
+                    c"format_whitelist".as_ptr(),
+                    whitelist.as_ptr(),
+                    0,
+                )
+            };
+            if result < 0 {
+                unsafe {
+                    ffmpeg::ffi::av_dict_free(&mut options);
+                    ffmpeg::ffi::avformat_free_context(format);
+                }
+                return Err(Error::from(result).to_string());
+            }
+        }
         let open_result = unsafe {
             ffmpeg::ffi::avformat_open_input(
                 &mut format,
                 ptr::null(),
                 ptr::null_mut(),
-                ptr::null_mut(),
+                &mut options,
             )
         };
+        unsafe { ffmpeg::ffi::av_dict_free(&mut options) };
         if open_result < 0 {
             return Err(Error::from(open_result).to_string());
         }
@@ -269,16 +323,68 @@ impl FfmpegVideoDecoder {
             return Err(Error::from(stream_info_result).to_string());
         }
 
-        let input = unsafe { format::context::Input::wrap(format) };
-        let stream = input
+        Ok(Self {
+            input: unsafe { format::context::Input::wrap(format) },
+            _avio: avio_owner,
+            _io_state: io_state,
+        })
+    }
+}
+
+unsafe extern "C" fn reject_secondary_io(
+    _context: *mut ffmpeg::ffi::AVFormatContext,
+    _io: *mut *mut ffmpeg::ffi::AVIOContext,
+    _url: *const std::ffi::c_char,
+    _flags: c_int,
+    _options: *mut *mut ffmpeg::ffi::AVDictionary,
+) -> c_int {
+    -libc::EACCES
+}
+
+impl FfmpegVideoDecoder {
+    pub fn open(source: Arc<dyn MediaSource>) -> Result<Self, String> {
+        Self::open_video(source, Demux::Auto)
+    }
+
+    pub fn open_legacy_host_video(source: Arc<dyn MediaSource>) -> Result<Self, String> {
+        Self::open_video(source, Demux::Legacy)
+    }
+
+    pub fn open_webm(source: Arc<dyn MediaSource>) -> Result<Self, String> {
+        Self::open_video(source, Demux::Matroska)
+    }
+
+    fn open_video(source: Arc<dyn MediaSource>, demux: Demux) -> Result<Self, String> {
+        let source = SourceInput::open(source, demux)?;
+        let hosted = demux != Demux::Auto;
+        let timestamp_origin_us = if hosted {
+            source.timeline_start_us()
+        } else {
+            0
+        };
+        let stream = source
+            .input
             .streams()
             .best(Type::Video)
             .ok_or_else(|| "no video stream".to_string())?;
         let stream_index = stream.index();
         let time_base = stream.time_base();
-        let rate = stream.avg_frame_rate();
-        let decoder_context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|error| error.to_string())?;
+        let theora_hold_end_us = (demux == Demux::Legacy
+            && stream.parameters().id() == ffmpeg::codec::Id::THEORA)
+            .then_some(0);
+        let average = stream.avg_frame_rate();
+        let rate = if hosted && !valid_rate(average) {
+            stream.rate()
+        } else {
+            average
+        };
+        let rate = valid_rate(rate).then_some(rate);
+        let mut decoder_context =
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+                .map_err(|error| error.to_string())?;
+        if hosted {
+            unsafe { (*decoder_context.as_mut_ptr()).max_pixels = HOST_MAX_PIXELS };
+        }
         let decoder = decoder_context
             .decoder()
             .video()
@@ -286,8 +392,15 @@ impl FfmpegVideoDecoder {
         let info = VideoStreamInfo {
             width: decoder.width(),
             height: decoder.height(),
-            frame_rate: frame_rate(&stream),
-            duration: duration_from_stream(&stream),
+            frame_rate: rate.map(|rate| (rate.numerator() as u32, rate.denominator() as u32)),
+            duration: {
+                let stream_duration = duration_from_stream(&stream);
+                if demux == Demux::Matroska && stream_duration.is_zero() {
+                    Duration::from_micros(source.input.duration().max(0) as u64)
+                } else {
+                    stream_duration
+                }
+            },
         };
         let rgba_scaler = scaling::Context::get(
             decoder.format(),
@@ -301,23 +414,26 @@ impl FfmpegVideoDecoder {
         .map_err(|error| error.to_string())?;
 
         Ok(Self {
-            input,
+            source,
             decoder,
             rgba_scaler,
             yuv_scaler: None,
             stream_index,
             time_base,
-            frame_rate: (rate.numerator() > 0 && rate.denominator() > 0).then_some(rate),
+            timestamp_origin_us,
+            frame_rate: rate,
             info,
+            theora_hold_end_us,
             eof: false,
-            _source: source_box,
-            _avio: avio_owner,
-            _io_state: io_state,
         })
     }
 
     pub fn info(&self) -> VideoStreamInfo {
         self.info
+    }
+
+    pub fn implicit_hold_end_us(&self) -> u64 {
+        self.theora_hold_end_us.unwrap_or(0)
     }
 
     pub fn next_rgba_frame(&mut self) -> Result<Option<RgbaVideoFrame>, String> {
@@ -335,8 +451,14 @@ impl FfmpegVideoDecoder {
     }
 
     pub fn seek_start(&mut self) -> Result<(), String> {
-        self.input.seek(0, ..).map_err(|error| error.to_string())?;
+        self.source
+            .input
+            .seek(0, ..)
+            .map_err(|error| error.to_string())?;
         self.decoder.flush();
+        if let Some(end) = &mut self.theora_hold_end_us {
+            *end = 0;
+        }
         self.eof = false;
         Ok(())
     }
@@ -352,8 +474,22 @@ impl FfmpegVideoDecoder {
                         return Ok(None);
                     }
                     let mut packet = Packet::empty();
-                    match packet.read(&mut self.input) {
+                    match packet.read(&mut self.source.input) {
                         Ok(()) if packet.stream() != self.stream_index => continue,
+                        Ok(()) if packet.size() == 0 && self.theora_hold_end_us.is_some() => {
+                            // Theora uses empty packets to hold the previous image.
+                            if let Some(end) = pts_micros(
+                                packet
+                                    .pts()
+                                    .map(|pts| pts.saturating_add(packet.duration().max(0))),
+                                self.time_base,
+                            ) {
+                                let end =
+                                    end.saturating_sub(self.timestamp_origin_us).max(0) as u64;
+                                let previous = self.implicit_hold_end_us();
+                                self.theora_hold_end_us = Some(previous.max(end));
+                            }
+                        }
                         Ok(()) => {
                             self.decoder
                                 .send_packet(&packet)
@@ -486,7 +622,8 @@ impl FfmpegVideoDecoder {
         plane_count: u8,
         planes: [VideoPlane; MAX_VIDEO_PLANES],
     ) -> DecodedVideoFrame {
-        let pts = pts_micros(frame.pts().or_else(|| frame.timestamp()), self.time_base);
+        let pts = pts_micros(frame.pts().or_else(|| frame.timestamp()), self.time_base)
+            .map(|pts| pts.saturating_sub(self.timestamp_origin_us));
         let duration = self
             .frame_rate
             .and_then(|rate| {
@@ -579,6 +716,194 @@ fn checked_plane_len(width: u32, height: u32) -> Result<usize, String> {
         .ok_or_else(|| "video plane size overflow".to_string())
 }
 
+pub struct HostPcmBlock {
+    pub pts_us: u64,
+    pub stereo_i16: Vec<i16>,
+}
+
+pub struct LegacyHostAudioDecoder {
+    source: SourceInput,
+    decoder: ffmpeg::decoder::Audio,
+    stream_index: usize,
+    time_base: Rational,
+    timestamp_origin_us: i64,
+    resampler: Option<resampling::Context>,
+    origin_us: Option<u64>,
+    frames: u64,
+    eof: bool,
+    drained: bool,
+}
+
+impl LegacyHostAudioDecoder {
+    const RATE: u32 = 48_000;
+    const FORMAT: format::Sample = format::Sample::I16(format::sample::Type::Packed);
+    const MAX_FRAMES: usize = 131_072;
+    const TIMESTAMP_JITTER_US: u64 = 5_000;
+
+    pub fn open(source: Arc<dyn MediaSource>) -> Result<Option<Self>, String> {
+        Self::open_audio(source, Demux::Legacy)
+    }
+
+    pub fn open_webm(source: Arc<dyn MediaSource>) -> Result<Option<Self>, String> {
+        Self::open_audio(source, Demux::Matroska)
+    }
+
+    fn open_audio(source: Arc<dyn MediaSource>, demux: Demux) -> Result<Option<Self>, String> {
+        let source = SourceInput::open(source, demux)?;
+        let timestamp_origin_us = source.timeline_start_us();
+        let Some(stream) = source.input.streams().best(Type::Audio) else {
+            return Ok(None);
+        };
+        let stream_index = stream.index();
+        let time_base = stream.time_base();
+        let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|error| error.to_string())?;
+        unsafe { (*context.as_mut_ptr()).max_samples = Self::MAX_FRAMES as i64 * 8 };
+        let decoder = context
+            .decoder()
+            .audio()
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Self {
+            source,
+            decoder,
+            stream_index,
+            time_base,
+            timestamp_origin_us,
+            resampler: None,
+            origin_us: None,
+            frames: 0,
+            eof: false,
+            drained: false,
+        }))
+    }
+
+    pub fn next_pcm(&mut self) -> Result<Option<HostPcmBlock>, String> {
+        while !self.drained {
+            let mut input = ffmpeg::frame::Audio::empty();
+            match self.decoder.receive_frame(&mut input) {
+                Ok(()) => {
+                    if let Some(block) = self.resample(input)? {
+                        return Ok(Some(block));
+                    }
+                }
+                Err(Error::Eof) => break,
+                Err(Error::Other { errno }) if errno == libc::EAGAIN => {
+                    if self.eof {
+                        break;
+                    }
+                    let mut packet = Packet::empty();
+                    match packet.read(&mut self.source.input) {
+                        Ok(()) if packet.stream() != self.stream_index => continue,
+                        Ok(()) => self
+                            .decoder
+                            .send_packet(&packet)
+                            .map_err(|err| err.to_string())?,
+                        Err(Error::Eof) => {
+                            self.eof = true;
+                            self.decoder.send_eof().map_err(|err| err.to_string())?;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        if self.drained {
+            return Ok(None);
+        }
+        self.drained = true;
+        let Some(resampler) = self.resampler.as_mut() else {
+            return Ok(None);
+        };
+        if resampler.delay().is_none() {
+            return Ok(None);
+        }
+        let mut tail = ffmpeg::frame::Audio::new(Self::FORMAT, 4096, ChannelLayout::STEREO);
+        resampler
+            .flush(&mut tail)
+            .map_err(|error| error.to_string())?;
+        Ok(self.block(&tail))
+    }
+
+    fn resample(
+        &mut self,
+        mut input: ffmpeg::frame::Audio,
+    ) -> Result<Option<HostPcmBlock>, String> {
+        let rate = input.rate();
+        if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&input.channels()) {
+            return Err("unsupported audio layout or rate".into());
+        }
+        let layout = normalized_audio_layout(input.channel_layout(), input.channels());
+        input.set_channel_layout(layout);
+        let capacity = (input.samples() as u64)
+            .saturating_mul(Self::RATE.into())
+            .div_ceil(rate.into())
+            .saturating_add(256);
+        if capacity > Self::MAX_FRAMES as u64 {
+            return Err("decoded audio block is too large".into());
+        }
+        if self.resampler.as_ref().is_none_or(|resampler| {
+            let previous = resampler.input();
+            previous.format != input.format()
+                || previous.channel_layout != layout
+                || previous.rate != rate
+        }) {
+            self.resampler = Some(
+                resampling::Context::get(
+                    input.format(),
+                    layout,
+                    rate,
+                    Self::FORMAT,
+                    ChannelLayout::STEREO,
+                    Self::RATE,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+        let resampler = self.resampler.as_mut().unwrap();
+        if let Some(pts) = pts_micros(input.timestamp().or_else(|| input.pts()), self.time_base) {
+            let delay_us =
+                Self::samples_to_micros(resampler.delay().map_or(0, |delay| delay.output as u64));
+            let pts = (pts.saturating_sub(self.timestamp_origin_us).max(0) as u64)
+                .saturating_sub(delay_us);
+            let next_pts = self
+                .origin_us
+                .unwrap_or(0)
+                .saturating_add(Self::samples_to_micros(self.frames));
+            // Millisecond packet timestamps can round independently of the PCM clock.
+            if self.frames == 0 || pts > next_pts.saturating_add(Self::TIMESTAMP_JITTER_US) {
+                self.origin_us = Some(pts);
+                self.frames = 0;
+            }
+        }
+        let mut output =
+            ffmpeg::frame::Audio::new(Self::FORMAT, capacity as usize, ChannelLayout::STEREO);
+        resampler
+            .run(&input, &mut output)
+            .map_err(|error| error.to_string())?;
+        Ok(self.block(&output))
+    }
+
+    fn samples_to_micros(samples: u64) -> u64 {
+        samples.saturating_mul(1_000_000) / u64::from(Self::RATE)
+    }
+
+    fn block(&mut self, frame: &ffmpeg::frame::Audio) -> Option<HostPcmBlock> {
+        if frame.samples() == 0 {
+            return None;
+        }
+        let pts_us = self
+            .origin_us
+            .unwrap_or(0)
+            .saturating_add(Self::samples_to_micros(self.frames));
+        self.frames = self.frames.saturating_add(frame.samples() as u64);
+        Some(HostPcmBlock {
+            pts_us,
+            stereo_i16: frame.plane::<i16>(0).to_vec(),
+        })
+    }
+}
+
 /// Decodes the best audio stream from `source` into a canonical stereo PCM WAV.
 ///
 /// Returning `Ok(false)` means the media contains no decodable audio stream.
@@ -588,11 +913,12 @@ pub fn decode_audio_to_wav(
     output: &Path,
     cancelled: Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    INIT.clone()?;
+    initialize();
+    let source_box = Box::new(Arc::clone(&source));
     let mut io_state = Box::new(SourceIoState {
         source,
         offset: 0,
-        cancelled: Some(Arc::clone(&cancelled)),
+        cancelled: Some(cancelled.clone()),
     });
     let io_pointer = (&mut *io_state as *mut SourceIoState).cast::<c_void>();
     let avio_buffer = unsafe { ffmpeg::ffi::av_malloc(AVIO_BUFFER_SIZE) }.cast::<u8>();
@@ -662,7 +988,7 @@ pub fn decode_audio_to_wav(
 
     loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err("audio extraction cancelled".to_string());
+            return Err("audio extraction cancelled".into());
         }
         let mut frame = ffmpeg::frame::Audio::empty();
         match decoder.receive_frame(&mut frame) {
@@ -703,14 +1029,13 @@ pub fn decode_audio_to_wav(
                     .ok_or_else(|| "audio resampler is unavailable".to_string())?
                     .run(&frame, &mut converted)
                     .map_err(|error| format!("audio resampler run failed: {error}"))?;
-                let samples = converted.plane::<(i16, i16)>(0);
-                for (left, right) in samples {
+                let samples = converted.plane::<i16>(0);
+                for sample in samples {
                     writer
-                        .write_all(&left.to_le_bytes())
-                        .and_then(|_| writer.write_all(&right.to_le_bytes()))
+                        .write_all(&sample.to_le_bytes())
                         .map_err(|error| error.to_string())?;
                 }
-                data_len = data_len.saturating_add((samples.len() * 4) as u64);
+                data_len = data_len.saturating_add((samples.len() * 2) as u64);
             }
             Err(Error::Eof) => break,
             Err(Error::Other { errno }) if errno == libc::EAGAIN => {
@@ -754,6 +1079,7 @@ pub fn decode_audio_to_wav(
     writer.flush().map_err(|error| error.to_string())?;
     drop(input);
     drop(avio_owner);
+    drop((source_box, io_state));
     Ok(true)
 }
 
@@ -892,5 +1218,15 @@ mod tests {
         );
         assert_eq!(frame.info.planes[2].offset, 16 * 16 + 8 * 8);
         assert_eq!(frame.pixels.len(), 16 * 16 + 2 * 8 * 8);
+    }
+
+    #[test]
+    fn opening_then_stopping_video_releases_its_source() {
+        let source = Arc::new(BytesSource(base64_decode(ONE_FRAME_MPEG_BASE64)));
+        let weak = Arc::downgrade(&source);
+        let decoder = FfmpegVideoDecoder::open(source).unwrap();
+        assert_eq!((decoder.info().width, decoder.info().height), (16, 16));
+        drop(decoder);
+        assert!(weak.upgrade().is_none());
     }
 }
