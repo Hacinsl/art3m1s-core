@@ -133,7 +133,10 @@ fn android_open_requires_valid_activation() {
         UNSUPPORTED
     );
     assert!(table.is_null());
-    assert_eq!(unsafe { negotiate(name, ANDROID_CONTEXT_VERSION, &mut table) }, OK);
+    assert_eq!(
+        unsafe { negotiate(name, ANDROID_CONTEXT_VERSION, &mut table) },
+        OK
+    );
     let table = unsafe { &*table.cast::<AndroidContextV1>() };
     assert!(table.header.accepts::<AndroidContextV1>());
     let mut error = Error::default();
@@ -289,6 +292,7 @@ unsafe extern "C" fn host_window(
 /// Opens `boot.iet` on the real native owner, waits for `until` and closes.
 fn run_script(
     boot: &str,
+    raster: Extent,
     answer: fn(&str) -> u32,
     until: impl Fn(&SessionState, &Host) -> bool,
 ) -> (SessionState, Vec<(String, String, usize)>) {
@@ -321,7 +325,7 @@ fn run_script(
             request: Some(host_window),
             invalidate: Some(invalidate),
         },
-        Extent::default(),
+        raster,
     )
     .unwrap_or_else(|error| {
         panic!(
@@ -329,6 +333,17 @@ fn run_script(
             String::from_utf8_lossy(&error.message[..error.message_len as usize])
         )
     });
+    let logical = Extent {
+        width: 64,
+        height: 48,
+    };
+    assert_eq!(opened.surface.logical, logical);
+    let expected_raster = if raster == Extent::default() {
+        logical
+    } else {
+        raster
+    };
+    assert_eq!(opened.surface.raster, expected_raster);
     let deadline = Instant::now() + Duration::from_secs(20);
     let state = loop {
         let mut state = std::mem::MaybeUninit::<SessionState>::uninit();
@@ -366,7 +381,15 @@ const CONFIRM_EXIT: &str = "[dialog title=\"Quit\" message=\"Leave the game?\" v
 #[test]
 #[ignore = "requires a hardware native GPU adapter and audio output"]
 fn exit_tag_finishes_the_session() {
-    let (state, modals) = run_script("[exit]\n[stop]\n", |_| 0, finished);
+    let (state, modals) = run_script(
+        "[exit]\n[stop]\n",
+        Extent {
+            width: 128,
+            height: 96,
+        },
+        |_| 0,
+        finished,
+    );
     assert_finished(&state);
     assert!(modals.is_empty());
 }
@@ -376,6 +399,7 @@ fn exit_tag_finishes_the_session() {
 fn lua_exit_finishes_the_session() {
     let (state, _) = run_script(
         "[lua]\nfunction quit(e)\n    e:exit()\nend\n[/lua]\n[calllua function=\"quit\"]\n[stop]\n",
+        Extent::default(),
         |_| 0,
         finished,
     );
@@ -385,7 +409,7 @@ fn lua_exit_finishes_the_session() {
 #[test]
 #[ignore = "requires a hardware native GPU adapter and audio output"]
 fn accepted_exit_dialog_finishes_the_session() {
-    let (state, modals) = run_script(CONFIRM_EXIT, |_| 1, finished);
+    let (state, modals) = run_script(CONFIRM_EXIT, Extent::default(), |_| 1, finished);
     assert_finished(&state);
     assert_eq!(
         modals,
@@ -399,6 +423,7 @@ fn accepted_exit_dialog_finishes_the_session() {
 fn cancelled_exit_dialog_keeps_the_game_running() {
     let (state, modals) = run_script(
         CONFIRM_EXIT,
+        Extent::default(),
         |caption| if caption == "Quit" { 2 } else { 1 },
         |state, host| state.state == SESSION_FINISHED || host.modals.lock().unwrap().len() == 2,
     );
