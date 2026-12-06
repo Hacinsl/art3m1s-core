@@ -181,15 +181,7 @@ pub(crate) fn drain(
             return Err(invalid());
         }
         let mut bytes = vec![0; next];
-        let mut count = 0;
-        let written = unsafe {
-            art3m1s_core::host_events::art3m1s_poll_events_v1(
-                events as *const HostEvents as *mut HostEvents,
-                bytes.as_mut_ptr(),
-                bytes.len(),
-                &mut count,
-            )
-        };
+        let (written, count) = events.poll_events(&mut bytes);
         if written == 0 || written > bytes.len() || count == 0 {
             return Err(invalid());
         }
