@@ -1,12 +1,15 @@
 use super::*;
 use kira::{
-    backend::DefaultBackend,
+    AudioManager, AudioManagerSettings, Decibels, Panning, Tween,
+    backend::{
+        Backend, DefaultBackend,
+        mock::{MockBackend, MockBackendSettings},
+    },
     sound::{
-        static_sound::{StaticSoundData, StaticSoundHandle},
         PlaybackState,
+        static_sound::{StaticSoundData, StaticSoundHandle},
     },
     track::{TrackBuilder, TrackHandle},
-    AudioManager, AudioManagerSettings, Decibels, Panning, Tween,
 };
 use std::time::Duration;
 struct Voice {
@@ -83,11 +86,32 @@ pub(super) fn run(
     rx: Receiver<MixerCommand>,
     state: &WorkerState,
     ready: SyncSender<bool>,
+    null_audio: bool,
 ) -> NativeResult<()> {
+    if null_audio {
+        let mut manager = AudioManager::<MockBackend>::new(AudioManagerSettings {
+            internal_buffer_size: 480,
+            backend_settings: MockBackendSettings {
+                sample_rate: 48_000,
+            },
+            ..Default::default()
+        })
+        .map_err(|_| fail())?;
+        let mut last = std::time::Instant::now();
+        return run_manager(&mut manager, rx, state, ready, |backend| {
+            let now = std::time::Instant::now();
+            let block = Duration::from_millis(10);
+            while now.duration_since(last) >= block {
+                backend.on_start_processing();
+                backend.process();
+                last += block;
+            }
+        });
+    }
     let mut manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
         .map_err(|e| error::invalid("SHINKI_EMU_ARTEMIS_AUDIO_DEVICE", e.to_string()))?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_manager(&mut manager, rx, state, ready)
+        run_manager(&mut manager, rx, state, ready, |_| {})
     }));
     // This is the native audio owner, never the device's real-time callback.
     // Join even when decoding, setup or a mixer command failed or panicked.
@@ -100,11 +124,12 @@ pub(super) fn run(
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
-fn run_manager(
-    manager: &mut AudioManager<DefaultBackend>,
+fn run_manager<B: Backend>(
+    manager: &mut AudioManager<B>,
     rx: Receiver<MixerCommand>,
     state: &WorkerState,
     ready: SyncSender<bool>,
+    mut advance: impl FnMut(&mut B),
 ) -> NativeResult<()> {
     let mut add_bus = || {
         manager
@@ -125,6 +150,7 @@ fn run_manager(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
+        advance(manager.backend_mut());
         commands.extend(rx.try_iter());
         for command in commands {
             if state.cancelled.load(Ordering::Acquire) {

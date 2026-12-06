@@ -190,7 +190,7 @@ fn malformed_archive_releases_native_session_lease() {
     }
 }
 #[test]
-fn non_default_render_extent_is_rejected() {
+fn out_of_range_render_extent_is_rejected() {
     let api = api();
     let root = tempfile::tempdir().unwrap();
     let mut error = Error::default();
@@ -205,7 +205,7 @@ fn non_default_render_extent_is_rejected() {
             invalidate: Some(invalidate),
         },
         Extent {
-            width: 1920,
+            width: 4097,
             height: 1080,
         },
     )

@@ -3,9 +3,9 @@ use crate::error::{self, NativeError, NativeResult};
 use art3m1s_core::media::MediaSource;
 use parking_lot::Mutex;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channel {
     Bgm,
@@ -67,7 +67,7 @@ pub(crate) struct AudioBridge {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 impl AudioBridge {
-    pub(crate) fn start(cancelled: Arc<AtomicBool>) -> NativeResult<Self> {
+    pub(crate) fn start(cancelled: Arc<AtomicBool>, null_audio: bool) -> NativeResult<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel(128);
         let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(128);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -81,7 +81,7 @@ impl AudioBridge {
             .name("artemis-native-audio".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mixer::run(rx, &state, ready_tx)
+                    mixer::run(rx, &state, ready_tx, null_audio)
                 }));
                 let failure = match result {
                     Ok(Ok(())) => None,

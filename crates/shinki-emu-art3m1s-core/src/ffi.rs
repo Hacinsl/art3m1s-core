@@ -3,18 +3,34 @@ use crate::{
     provider,
     session::{Platform, SessionOwner},
 };
-use shinki_emu_abi::*;
 use parking_lot::Mutex;
+use shinki_emu_abi::*;
 use std::{
     ffi::c_void,
     path::Path,
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
-const CAPABILITIES: u64 = CAP_CPU_SURFACE;
+const CAPABILITIES: u64 = CAP_CPU_SURFACE | CAP_RENDER_EXTENT;
+const RENDER_EXTENT: RenderExtentSupport = RenderExtentSupport {
+    min: Extent {
+        width: 1,
+        height: 1,
+    },
+    max: Extent {
+        width: 4096,
+        height: 4096,
+    },
+    default: Extent {
+        width: 0,
+        height: 0,
+    },
+    flags: RENDER_PRESERVE_ASPECT,
+    reserved: 0,
+};
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 struct Metadata {
     fields: [ConfigField; provider::FIELD_COUNT],
@@ -123,7 +139,7 @@ unsafe extern "C" fn describe(out: *mut Descriptor, error: *mut Error) -> Status
                 configuration_count: METADATA.fields.len(),
                 display_name: Bytes::new(b"Art3m1s"),
                 family_name: Bytes::new(b"Artemis"),
-                render: RenderExtentSupport::default(),
+                render: RENDER_EXTENT,
             };
         }
         Ok(())
@@ -196,7 +212,7 @@ unsafe extern "C" fn open(
     }
     let header = unsafe { (*request).header };
     if header.accepts::<OpenRequest>()
-        && RenderExtentSupport::default()
+        && RENDER_EXTENT
             .validate_request(CAPABILITIES, unsafe { (*request).render_extent })
             .is_err()
     {
@@ -204,7 +220,7 @@ unsafe extern "C" fn open(
             error,
             INVALID_ARGUMENT,
             "SHINKI_EMU_ARTEMIS_RENDER_EXTENT",
-            "render extent is not configurable for Artemis",
+            "requested render extent is outside the supported range",
         );
     }
     #[cfg(all(target_os = "android", not(feature = "static-core")))]
@@ -252,7 +268,8 @@ unsafe extern "C" fn open(
         let owner = SessionOwner::open(
             Path::new(path).to_owned(),
             archive,
-            configuration.extra_archive,
+            configuration,
+            request.render_extent,
             request.session_epoch,
             request.window,
             Platform(request.host.window, request.host.cancellation),
@@ -293,8 +310,9 @@ unsafe extern "C" fn input(
 ) -> Status {
     boundary(error, || {
         let owner = unsafe { owner(session)? };
-        let values = unsafe { borrowed_array(data, count, 1024) }
-            .map_err(|_| crate::error::invalid("SHINKI_EMU_ARTEMIS_INPUT", "invalid input array"))?;
+        let values = unsafe { borrowed_array(data, count, 1024) }.map_err(|_| {
+            crate::error::invalid("SHINKI_EMU_ARTEMIS_INPUT", "invalid input array")
+        })?;
         let inputs = values
             .iter()
             .map(|value| unsafe { crate::events::decode(value) })

@@ -9,15 +9,15 @@ use art3m1s_core::{
     backend::BackendSelection, host_events::HostEvents, host_files::HostResources,
     runtime::CoreRuntime,
 };
-use shinki_emu_abi::*;
 use parking_lot::Mutex;
+use shinki_emu_abi::*;
 use std::{
     ops::ControlFlow,
     path::PathBuf,
     sync::{
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -76,7 +76,8 @@ impl SessionOwner {
     pub(crate) fn open(
         path: PathBuf,
         archive: PathBuf,
-        extra_archive: String,
+        configuration: provider::Configuration,
+        render_extent: Extent,
         epoch: u64,
         window: WindowState,
         platform: Platform,
@@ -107,11 +108,18 @@ impl SessionOwner {
                 let _lease = lease;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     platform.check(epoch)?;
-                    let mut runtime =
-                        Runtime::boot(path, archive, extra_archive, stop.clone(), platform, epoch)?;
+                    let mut runtime = Runtime::boot(
+                        path,
+                        archive,
+                        configuration,
+                        render_extent,
+                        stop.clone(),
+                        platform,
+                        epoch,
+                    )?;
                     {
                         let mut state = shared.lock();
-                        state.info = surface(runtime.rt.stage_width(), runtime.rt.stage_height());
+                        state.info = runtime.surface_info();
                         state.info.validate().map_err(|_| {
                             error::invalid(
                                 "SHINKI_EMU_ARTEMIS_FRAME_SIZE",
@@ -282,13 +290,15 @@ impl Runtime {
     fn boot(
         path: PathBuf,
         archive: PathBuf,
-        extra_archive: String,
+        configuration: provider::Configuration,
+        render_extent: Extent,
         stop: Arc<AtomicBool>,
         platform: Platform,
         epoch: u64,
     ) -> NativeResult<Self> {
-        let (resources, ini) =
-            project_resources(&archive, &extra_archive, || platform.check(epoch))?;
+        let (resources, ini) = project_resources(&archive, &configuration.extra_archive, || {
+            platform.check(epoch)
+        })?;
         let save_dir = path.join("savedata");
         std::fs::create_dir_all(&save_dir)
             .map_err(|e| error::invalid("SHINKI_EMU_ARTEMIS_SAVE_DIR", e.to_string()))?;
@@ -312,15 +322,38 @@ impl Runtime {
             events,
             window: media::WindowRequests::default(),
         };
-        native.audio = Some(AudioBridge::start(stop)?);
+        native.audio = Some(AudioBridge::start(stop, configuration.null_audio)?);
         platform.check(epoch)?;
         native
             .rt
             .load_project_bytes(&ini, "WINDOWS")
             .map_err(error::engine)?;
+        let raster = if render_extent == Extent::default() {
+            let scale = configuration.resolution_scale;
+            let width = native.rt.stage_width().checked_mul(scale);
+            let height = native.rt.stage_height().checked_mul(scale);
+            width
+                .zip(height)
+                .ok_or_else(|| error::engine("raster size overflow".into()))?
+        } else {
+            (render_extent.width, render_extent.height)
+        };
+        native
+            .rt
+            .set_offscreen_resolution(raster.0, raster.1)
+            .map_err(error::engine)?;
         native.rt.take_timeline_reset();
         Ok(native)
     }
+    fn surface_info(&self) -> SurfaceInfo {
+        let (width, height) = self.rt.raster_size();
+        SurfaceInfo {
+            raster: Extent { width, height },
+            stride: u64::from(width) * 4,
+            ..surface(self.rt.stage_width(), self.rt.stage_height())
+        }
+    }
+
     fn drain(
         &mut self,
         platform: Platform,
@@ -532,14 +565,15 @@ impl Runtime {
                 }) {
                     let pixels = slot.get_or_insert_with(|| Arc::new(Vec::new()));
                     let bytes = Arc::get_mut(pixels).unwrap();
-                    bytes.resize(self.rt.pixel_buffer_size(), 0);
-                    self.rt
-                        .try_capture_frame_into(bytes)
-                        .map_err(error::engine)?;
-                    let info = surface(self.rt.stage_width(), self.rt.stage_height());
+                    let info = self.surface_info();
                     info.validate().map_err(|_| {
                         error::invalid("SHINKI_EMU_ARTEMIS_FRAME_SIZE", "invalid complete frame")
                     })?;
+                    bytes.resize(info.stride as usize * info.raster.height as usize, 0);
+                    self.rt
+                        .try_capture_raster_into(bytes)
+                        .map_err(error::engine)?;
+
                     let mut state = shared.lock();
                     if state.info.logical != info.logical || state.info.raster != info.raster {
                         state.identity.output_epoch =
@@ -604,12 +638,16 @@ fn publish_timeline_reset(
 ) -> NativeResult<()> {
     let next = {
         let mut state = shared.lock();
-        let next = context.load(Ordering::Acquire).checked_add(1).ok_or_else(|| {
-            error::invalid("SHINKI_EMU_ARTEMIS_GENERATION", "context epoch exhausted")
-        })?;
-        state.identity.output_epoch = state.identity.output_epoch.checked_add(1).ok_or_else(|| {
-            error::invalid("SHINKI_EMU_ARTEMIS_GENERATION", "output epoch exhausted")
-        })?;
+        let next = context
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or_else(|| {
+                error::invalid("SHINKI_EMU_ARTEMIS_GENERATION", "context epoch exhausted")
+            })?;
+        state.identity.output_epoch =
+            state.identity.output_epoch.checked_add(1).ok_or_else(|| {
+                error::invalid("SHINKI_EMU_ARTEMIS_GENERATION", "output epoch exhausted")
+            })?;
         state.pixels = None;
         state.identity.generation = 0;
         context.store(next, Ordering::Release);
@@ -694,7 +732,10 @@ mod tests {
         assert!(query(context.load(Ordering::Acquire), 3).is_continue());
 
         let state = shared.lock();
-        assert_eq!((state.identity.output_epoch, state.identity.generation), (12, 0));
+        assert_eq!(
+            (state.identity.output_epoch, state.identity.generation),
+            (12, 0)
+        );
         assert!(state.pixels.is_none());
         assert_eq!(lease.as_slice(), [16, 32, 64, 255]);
     }

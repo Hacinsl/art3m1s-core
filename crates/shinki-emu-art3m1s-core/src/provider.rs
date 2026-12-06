@@ -4,10 +4,18 @@ use crate::{
     session,
 };
 use art3m1s_core::archive as pfs_upk;
-use shinki_emu_abi::*;
 use encoding_rs::{Encoding, GB18030, SHIFT_JIS, UTF_8};
+use shinki_emu_abi::*;
 use std::path::{Path, PathBuf};
-pub(crate) const FIELD_COUNT: usize = 2;
+pub(crate) const FIELD_COUNT: usize = 4;
+const AUDIO_CHOICES: &[Bytes] = &[
+    Bytes::from_static(b"native"),
+    Bytes::from_static(b"nullaudiodevice"),
+];
+const AUDIO_LABELS: &[Bytes] = &[
+    Bytes::from_static(b"Native"),
+    Bytes::from_static(b"Null audio"),
+];
 pub(crate) fn fields() -> [ConfigField; FIELD_COUNT] {
     let archive = ConfigField {
         id: Bytes::new(b"archive"),
@@ -47,13 +55,59 @@ pub(crate) fn fields() -> [ConfigField; FIELD_COUNT] {
             ),
             ..archive
         },
+        ConfigField {
+            id: Bytes::new(b"resolution_scale"),
+            label: Bytes::new("渲染分辨率倍率".as_bytes()),
+            group: Bytes::new("图形".as_bytes()),
+            default_value: ConfigValue {
+                kind: VALUE_INTEGER,
+                integer: 1,
+                ..archive.default_value
+            },
+            integer_min: 1,
+            integer_max: 3,
+            flags: 0,
+            step: 1.0,
+            description: Bytes::new("相对于游戏原始分辨率的 GPU 渲染倍率。".as_bytes()),
+            ..archive
+        },
+        ConfigField {
+            id: Bytes::new(b"headless_audio_device"),
+            label: Bytes::new(b"Headless audio device"),
+            group: Bytes::new(b"Audio"),
+            default_value: ConfigValue {
+                kind: VALUE_ENUM,
+                text: AUDIO_CHOICES[0],
+                ..archive.default_value
+            },
+            flags: 0,
+            max_bytes: 32,
+            choices: AUDIO_CHOICES.as_ptr(),
+            choice_count: AUDIO_CHOICES.len(),
+            choice_labels: AUDIO_LABELS.as_ptr(),
+            description: Bytes::EMPTY,
+            ..archive
+        },
     ]
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Configuration {
     pub archive: String,
     pub extra_archive: String,
+    pub resolution_scale: u32,
+    pub null_audio: bool,
+}
+
+impl Default for Configuration {
+    fn default() -> Self {
+        Self {
+            archive: String::new(),
+            extra_archive: String::new(),
+            resolution_scale: 1,
+            null_audio: false,
+        }
+    }
 }
 
 /// Parse validated named entries; field order is not an ABI contract.
@@ -70,6 +124,16 @@ pub(crate) unsafe fn parse_configuration(entries: &[ConfigEntry]) -> NativeResul
     for entry in entries {
         let id = unsafe { entry.id.text(128) }
             .map_err(|_| error::invalid("SHINKI_EMU_ARTEMIS_CONFIG", "invalid field ID"))?;
+        if id == "resolution_scale" {
+            config.resolution_scale = entry.value.integer as u32;
+            continue;
+        }
+        if id == "headless_audio_device" {
+            config.null_audio = unsafe { entry.value.text.text(32) }
+                .map_err(|_| error::invalid("SHINKI_EMU_ARTEMIS_CONFIG", "invalid audio device"))?
+                == "nullaudiodevice";
+            continue;
+        }
         let (target, maximum) = match id {
             "archive" => (&mut config.archive, 255),
             "extra_archive" => (&mut config.extra_archive, 4096),
@@ -224,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn render_scale_and_null_audio_validate_through_the_descriptor() {
+        let mut scale = string_entry(b"resolution_scale", b"");
+        scale.value.kind = VALUE_INTEGER;
+        scale.value.integer = 2;
+        let mut audio = string_entry(b"headless_audio_device", b"nullaudiodevice");
+        audio.value.kind = VALUE_ENUM;
+
+        let config = unsafe { parse_configuration(&[audio, scale]) }.unwrap();
+        assert_eq!(config.resolution_scale, 2);
+        assert!(config.null_audio);
+
+        scale.value.integer = 4;
+        assert!(unsafe { parse_configuration(&[scale]) }.is_err());
+    }
+
+    #[test]
     fn named_configuration_is_order_independent_and_defaults_are_unchanged() {
         assert_eq!(
             unsafe { parse_configuration(&[]) }.unwrap(),
@@ -234,6 +314,7 @@ mod tests {
         let expected = Configuration {
             archive: "base.pfs".into(),
             extra_archive: "patches/中文.bak".into(),
+            ..Configuration::default()
         };
         assert_eq!(
             unsafe { parse_configuration(&[extra, archive]) }.unwrap(),
@@ -247,7 +328,8 @@ mod tests {
             unsafe { parse_configuration(&[extra]) }.unwrap(),
             Configuration {
                 archive: String::new(),
-                extra_archive: expected.extra_archive
+                extra_archive: expected.extra_archive,
+                ..Configuration::default()
             }
         );
         assert!(unsafe { parse_configuration(&[archive, archive]) }.is_err());
@@ -259,9 +341,11 @@ mod tests {
         assert_eq!(schema.len(), FIELD_COUNT);
         assert_eq!(unsafe { schema[0].id.text(128) }.unwrap(), "archive");
         assert_eq!(unsafe { schema[1].id.text(128) }.unwrap(), "extra_archive");
-        assert!(unsafe { schema[1].default_value.text.text(4096) }
-            .unwrap()
-            .is_empty());
+        assert!(
+            unsafe { schema[1].default_value.text.text(4096) }
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Public standalone PF6 with exactly one system.ini resource.
@@ -328,9 +412,11 @@ mod tests {
             b"save sentinel"
         );
         assert!(session::project_resources(&archive, "../selection.bak", || Ok(())).is_err());
-        assert!(session::project_resources(&archive, "", || {
-            Err(error::invalid("TEST_CANCELLED", "cancelled"))
-        })
-        .is_err());
+        assert!(
+            session::project_resources(&archive, "", || {
+                Err(error::invalid("TEST_CANCELLED", "cancelled"))
+            })
+            .is_err()
+        );
     }
 }
