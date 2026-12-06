@@ -238,12 +238,6 @@ pub struct RuntimeMediaSession {
     temporary_audio: Vec<PathBuf>,
 }
 
-impl Drop for RuntimeMediaSession {
-    fn drop(&mut self) {
-        self.invalidate_audio();
-    }
-}
-
 impl RuntimeMediaSession {
     pub fn new(host: crate::host::HostSession) -> Self {
         Self {
@@ -324,7 +318,7 @@ impl RuntimeMediaSession {
         let had_audio = !self.audio_jobs.is_empty();
         self.audio_jobs.clear();
         if had_audio {
-            crate::host_media::emit(
+            self.host.emit_media(
                 crate::host_media::HostMediaCommandKind::VideoAudioStopAll,
                 crate::host_media::EmptyPayload {},
             );
@@ -338,7 +332,7 @@ impl RuntimeMediaSession {
         if let Some(job) = self.audio_jobs.remove(&id.map(str::to_owned)) {
             // Join before publishing Stop: no extraction may publish Play later.
             drop(job);
-            crate::host_media::emit(
+            self.host.emit_media(
                 crate::host_media::HostMediaCommandKind::VideoAudioStop,
                 crate::host_media::VideoAudioStop { id },
             );
@@ -363,6 +357,7 @@ impl RuntimeMediaSession {
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = path.clone();
         let worker_id = id.clone();
+        let host = self.host.clone();
         let worker = std::thread::Builder::new()
             .name("art3m1s-video-audio".into())
             .spawn(move || {
@@ -378,7 +373,7 @@ impl RuntimeMediaSession {
                 match result {
                     Ok(true) => {
                         if let Some(path) = worker_path.to_str() {
-                            crate::host_media::emit(
+                            host.emit_media(
                                 crate::host_media::HostMediaCommandKind::VideoAudioPlay,
                                 crate::host_media::VideoAudioPlay {
                                     id: worker_id.as_deref(),
@@ -401,7 +396,6 @@ impl RuntimeMediaSession {
                 }
             })
             .map_err(|error| format!("video audio worker could not start: {error}"))?;
-        self.temporary_audio.retain(|path| path.exists());
         self.temporary_audio.push(path);
         self.audio_jobs.insert(
             id,
