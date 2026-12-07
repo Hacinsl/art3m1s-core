@@ -149,15 +149,26 @@ fn run_manager<B: Backend>(
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut commands = Vec::new();
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(command) => commands.push(command),
+        let command = match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(command) => Some(command),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        };
         advance(manager.backend_mut());
-        commands.extend(rx.try_iter());
-        for command in commands {
+        if !suspended {
+            voices.retain(|voice| {
+                if voice.handle.state() != PlaybackState::Stopped {
+                    return true;
+                }
+                if voice.notify {
+                    let _ = state.tx.try_send(SoundFinished {
+                        id: voice.id.clone(),
+                    });
+                }
+                false
+            });
+        }
+        if let Some(command) = command {
             if state.cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -289,20 +300,6 @@ fn run_manager<B: Backend>(
                 }
             }
         }
-        if suspended {
-            continue;
-        }
-        voices.retain(|voice| {
-            if voice.handle.state() != PlaybackState::Stopped {
-                return true;
-            }
-            if voice.notify {
-                let _ = state.tx.try_send(SoundFinished {
-                    id: voice.id.clone(),
-                });
-            }
-            false
-        });
     }
 }
 
