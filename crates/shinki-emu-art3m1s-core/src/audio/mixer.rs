@@ -83,7 +83,7 @@ fn decode(
     }
 }
 pub(super) fn run(
-    rx: Receiver<MixerCommand>,
+    rx: &Receiver<MixerCommand>,
     state: &WorkerState,
     ready: SyncSender<bool>,
     null_audio: bool,
@@ -101,6 +101,11 @@ pub(super) fn run(
         return run_manager(&mut manager, rx, state, ready, |backend| {
             let now = std::time::Instant::now();
             let block = Duration::from_millis(10);
+            // The null device should resume after a long host pause without
+            // processing minutes of missed device callbacks.
+            if now.duration_since(last) > block * 10 {
+                last = now - block * 10;
+            }
             while now.duration_since(last) >= block {
                 backend.on_start_processing();
                 backend.process();
@@ -126,7 +131,7 @@ pub(super) fn run(
 }
 fn run_manager<B: Backend>(
     manager: &mut AudioManager<B>,
-    rx: Receiver<MixerCommand>,
+    rx: &Receiver<MixerCommand>,
     state: &WorkerState,
     ready: SyncSender<bool>,
     mut advance: impl FnMut(&mut B),

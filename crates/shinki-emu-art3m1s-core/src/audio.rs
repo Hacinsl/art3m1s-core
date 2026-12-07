@@ -5,7 +5,8 @@ use parking_lot::Mutex;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channel {
     Bgm,
@@ -82,7 +83,7 @@ impl AudioBridge {
             .name("artemis-native-audio".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mixer::run(rx, &state, ready_tx, null_audio)
+                    mixer::run(&rx, &state, ready_tx, null_audio)
                 }));
                 let failure = match result {
                     Ok(Ok(())) => None,
@@ -115,21 +116,28 @@ impl AudioBridge {
         }
         Ok(bridge)
     }
-    pub(crate) fn send(&self, command: MixerCommand) -> NativeResult<ControlFlow<()>> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Ok(ControlFlow::Break(()));
-        }
-        match self.tx.try_send(command) {
-            Ok(()) => Ok(ControlFlow::Continue(())),
-            Err(std::sync::mpsc::TrySendError::Disconnected(_))
-                if self.cancelled.load(Ordering::Acquire) =>
-            {
-                Ok(ControlFlow::Break(()))
+    pub(crate) fn send(&self, mut command: MixerCommand) -> NativeResult<ControlFlow<()>> {
+        loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Ok(ControlFlow::Break(()));
             }
-            Err(_) => Err(error::invalid(
-                "SHINKI_EMU_ARTEMIS_AUDIO_QUEUE",
-                "audio command queue unavailable",
-            )),
+            match self.tx.try_send(command) {
+                Ok(()) => return Ok(ControlFlow::Continue(())),
+                Err(TrySendError::Full(pending)) => {
+                    command = pending;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) if self.cancelled.load(Ordering::Acquire) => {
+                    return Ok(ControlFlow::Break(()));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.check_error()?;
+                    return Err(error::invalid(
+                        "SHINKI_EMU_ARTEMIS_AUDIO_QUEUE",
+                        "audio command queue disconnected",
+                    ));
+                }
+            }
         }
     }
     pub(crate) fn drain_finished(&self) -> impl Iterator<Item = SoundFinished> + '_ {
