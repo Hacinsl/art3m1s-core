@@ -129,8 +129,9 @@ impl SessionOwner {
                     }
                     platform.check(epoch)?;
                     let _ = ready_tx.send(Ok(()));
+                    // Keep the receiver alive until the final session state is published.
                     runtime.run(
-                        rx,
+                        &rx,
                         OwnerState {
                             shared: &shared,
                             stop: &stop,
@@ -399,7 +400,7 @@ impl Runtime {
     }
     fn run(
         &mut self,
-        rx: Receiver<Command>,
+        rx: &Receiver<Command>,
         owner: OwnerState<'_>,
         epoch: u64,
         mut window: WindowState,
