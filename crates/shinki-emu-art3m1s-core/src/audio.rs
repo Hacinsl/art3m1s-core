@@ -27,6 +27,7 @@ pub(crate) enum MixerCommand {
         gain: f32,
         pan: f32,
         fade_ms: u64,
+        replace_fade_ms: u64,
     },
     Stop {
         id: Option<String>,

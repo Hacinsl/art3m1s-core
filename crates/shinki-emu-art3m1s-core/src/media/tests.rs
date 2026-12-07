@@ -4,12 +4,14 @@ fn rejects_video_without_fabricating_completion() {
     let events = HostEvents::new();
     events.set_enabled(true);
     events.push_media("video_play", "{}");
-    assert!(drain(
-        &events,
-        &HostResources::new(),
-        &mut WindowRequests::default()
-    )
-    .is_err());
+    assert!(
+        drain(
+            &events,
+            &HostResources::new(),
+            &mut WindowRequests::default()
+        )
+        .is_err()
+    );
     events.set_enabled(false);
 }
 #[test]
@@ -22,6 +24,37 @@ fn missing_audio_and_loop_resource_are_errors() {
         assert!(parse_media(payload.as_bytes(), &HostResources::new()).is_err());
     }
 }
+#[test]
+fn bgm_crossfade_uses_the_same_duration_for_both_voices() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("intro.ogg"), b"intro").unwrap();
+    std::fs::write(directory.path().join("loop.ogg"), b"loop").unwrap();
+    let resources = HostResources::new();
+    resources.mount_directory(directory.path()).unwrap();
+    let commands = parse_media(
+        br#"{"kind":"audio_bgm_crossfade","payload":{
+            "file":"intro.ogg","loop_file":"loop.ogg","loop":true,"time_ms":1200
+        }}"#,
+        &resources,
+    )
+    .unwrap();
+    assert!(matches!(
+        &commands[..],
+        [MixerCommand::Play {
+            channel: Channel::Bgm,
+            id: None,
+            sources: SourcePair {
+                loop_file: Some(_),
+                ..
+            },
+            loop_play: true,
+            fade_ms: 1200,
+            replace_fade_ms: 1200,
+            ..
+        }]
+    ));
+}
+
 #[test]
 fn script_gain_and_pan_use_native_thousandths() {
     assert_eq!(compat_gain(Some(1)), 0.001);

@@ -179,14 +179,8 @@ fn run_manager<B: Backend>(
                     gain,
                     pan,
                     fade_ms,
+                    replace_fade_ms,
                 } => {
-                    for voice in voices
-                        .iter_mut()
-                        .filter(|v| v.id == id && v.channel == channel)
-                    {
-                        voice.handle.stop(tween(0));
-                        voice.notify = false;
-                    }
                     let used = voices.iter().map(|v| v.frames).sum::<usize>();
                     if voices.len() >= 64 {
                         return Err(fail());
@@ -228,6 +222,12 @@ fn run_manager<B: Backend>(
                         data = data.fade_in_tween(tween(fade_ms));
                     }
                     let handle = buses[bus(channel)].play(data).map_err(|_| fail())?;
+                    for voice in voices.iter_mut().filter(|v| {
+                        v.id == id && v.channel == channel && (replace_fade_ms == 0 || v.notify)
+                    }) {
+                        voice.handle.stop(tween(replace_fade_ms));
+                        voice.notify = false;
+                    }
                     voices.push(Voice {
                         id,
                         channel,

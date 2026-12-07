@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use crate::error;
 use crate::error::{NativeError, NativeResult};
-use art3m1s_core::host_events::{HostEvents, EVENT_KIND_LOG, EVENT_KIND_MEDIA, EVENT_KIND_UI};
+use art3m1s_core::host_events::{EVENT_KIND_LOG, EVENT_KIND_MEDIA, EVENT_KIND_UI, HostEvents};
 use art3m1s_core::host_files::HostResources;
 use art3m1s_core::media::MediaSource;
 use serde::Deserialize;
@@ -43,6 +43,8 @@ struct PlayPayload {
     pan: Option<i64>,
     #[serde(rename = "fade_ms", default)]
     fade_ms: Option<u64>,
+    #[serde(default)]
+    time_ms: Option<u64>,
     #[serde(rename = "loop_file", default)]
     loop_file: Option<String>,
     #[serde(rename = "resolved_loop_file", default)]
@@ -205,7 +207,7 @@ pub(crate) fn drain(
                             return Err(error::invalid(
                                 "SHINKI_EMU_ARTEMIS_ENGINE",
                                 message.to_string(),
-                            ))
+                            ));
                         }
                         Some('W') => {
                             tracing::warn!(event = "shinki.emu.artemis.engine_log", "{message}")
@@ -323,6 +325,7 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
                 gain: 1.0,
                 pan: 0.0,
                 fade_ms: 0,
+                replace_fade_ms: 0,
             }
         }
         "audio_set_volume" => {
@@ -335,10 +338,10 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
                 value: p.value as f32,
             }
         }
-        "audio_bgm_play" | "audio_se_play" | "audio_voice_play" => {
+        "audio_bgm_play" | "audio_bgm_crossfade" | "audio_se_play" | "audio_voice_play" => {
             let p: PlayPayload = parse(envelope.payload)?;
             let channel = match envelope.kind.as_str() {
-                "audio_bgm_play" => Channel::Bgm,
+                "audio_bgm_play" | "audio_bgm_crossfade" => Channel::Bgm,
                 "audio_voice_play" => Channel::Voice,
                 _ => Channel::Se,
             };
@@ -347,6 +350,11 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
             } else {
                 p.id.clone()
             };
+            let crossfade_ms = if envelope.kind == "audio_bgm_crossfade" {
+                p.time_ms.ok_or_else(invalid)?
+            } else {
+                0
+            };
             MixerCommand::Play {
                 id,
                 channel,
@@ -354,7 +362,8 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
                 loop_play: p.r#loop,
                 gain: compat_gain(p.gain),
                 pan: compat_pan(p.pan),
-                fade_ms: p.fade_ms.unwrap_or(0),
+                fade_ms: p.fade_ms.unwrap_or(crossfade_ms),
+                replace_fade_ms: crossfade_ms,
             }
         }
         "audio_bgm_stop" | "audio_se_stop" => {
@@ -385,7 +394,7 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
             return Err(error::invalid(
                 "SHINKI_EMU_ARTEMIS_MEDIA_UNSUPPORTED",
                 format!("native command is not connected: {}", envelope.kind),
-            ))
+            ));
         }
     };
     Ok(vec![command])
