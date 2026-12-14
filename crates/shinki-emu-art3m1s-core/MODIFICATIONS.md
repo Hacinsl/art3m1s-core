@@ -28,7 +28,7 @@ Android 动态核心通过 `CoreApi.extension("shinki.emu.android_context", 1)` 
 
 适配入口切换为 `shinki_emu_query`；静态 `artemis_query` 返回同一 `CoreApi`，静态链接启用 `static-core`。删除旧 ProviderModule、Host advance 和必需 PCM sink。诊断先于 describe/probe/open；动态安装共享 diagnostic bridge，静态使用宿主 subscriber。不声明文字或资源 Hook。
 
-会话专属 native owner 创建、驱动和销毁原 VM、Vulkan/Metal、FFmpeg、资源与存档。上游没有设备 mixer，沿用现有 SDK Symphonia/Kira 解码混音，改由该会话的 Kira CPAL backend 持有真实设备；设备失败直接返回错误，不选 NullAudio。取消独立设置原子状态、唤醒 owner 并失效阻塞的 Host window 服务；关闭等待 owner 和音频 worker，库继续驻留。未支持的原生 UI/media 命令仍明确报错。
+会话专属 native owner 创建、驱动和销毁原 VM、Vulkan/Metal、FFmpeg、资源与存档。上游没有设备 mixer，沿用现有 SDK Symphonia/Kira 解码混音，改由该会话的 Kira CPAL backend 持有真实设备；设备失败直接返回错误，不选 NullAudio。取消独立设置原子状态、唤醒 owner 并失效阻塞的 Host window 服务；关闭等待 owner 和音频 worker，库继续驻留。未支持的原生 UI/media 命令仍明确报错。`bgm`、`se`、`voice` 引用的资源不存在时丢弃该条播放命令，缺失的 `loop_file` 只丢弃循环点；`SHINKI_EMU_ARTEMIS_AUDIO_SOURCE` 保留给真正的读取与设备故障。
 
 Kira 采用 `0.12.5`，以发布来源 `v0.12.5` 为基线，使用重放到该版本的 native-owner 生命周期修复 [Project-Shinkirou/kira@d3b2c85160361adcd7c899bfd91c09b31cf7979c](https://github.com/Project-Shinkirou/kira/commit/d3b2c85160361adcd7c899bfd91c09b31cf7979c)。该补丁新增 `stop_and_join`、可 join 的 stream-manager worker、spawn/panic 错误及生命周期测试；Artemis 的 `audio::mixer::run` 在所有退出路径调用 `manager.backend_mut().stop_and_join()`。Artemis 与 ShinkiEMU workspace 统一使用该 0.12.5 revision，避免 `StaticSoundData` 跨 crate 实例不兼容。
 
@@ -51,7 +51,15 @@ Demo 的 cn/en/tw 资源已由原生读取机制覆盖，当前不新增虚构�
 
 CPU 捕获沿用原生完整 stage target，报告实际 L=R；窗口 drawable 变化不改原生尺寸。指针按正在显示帧的会话/输出代次校验，再执行一次 raster→logical 映射。读取成功的存档通知换代，旧输出不再接受输入，但旧租约可在 close 后任意线程释放。
 
-鼠标适配保留原生 `hide`（零显示、非零显式隐藏）与 `autohide`（毫秒、零停用）的独立含义，`null` 不修改已有设置。显式隐藏不会被移动解除；空闲隐藏在指针活动后解除。上游对应实现见 [Art3m1s `applyMouseConfig` / `notifyMouseActivity`](https://github.com/Alphaly2K/Art3m1s/blob/2234686b9ccde9a4d6721ff0bfe8cf5364472bf7/lib/engine/backends/art3m1s_engine_runtime.dart#L456-L519)，核心继续只发送原生命令，不增加绘制或窗口旁路。
+鼠标适配把原生 `hide` 读作空闲自动消隐的开关，而不是立即隐藏：`hide=0` 表示显式可见，非零 `hide` 只开启自动消隐，时长取 `autohide`（毫秒）；未给出正数时长时套用 1 秒默许值。`null` 不修改已有设置。上游 Art3m1s 把 `hide=1` 当成永久隐藏，但 Artemis 脚本自己只能配置 1/5/10 秒与不消去四档，默认档恰好发送 `hide=1, autohide=0`，且脚本层没有绘制光标贴图的入口，按显式隐藏处理会让进入游戏后系统指针永久消失。空闲隐藏在指针活动后解除；核心继续只发送原生命令，不增加绘制或窗口旁路。
+
+宿主滚轮事件（ABI `INPUT_WHEEL`，`y` 为小数行数、正值向上）不再被当作无效输入拒绝。核心把它换算成 Artemis 的两个离散按键 `136`（滚轮上，缺省走日志）与 `137`（滚轮下，缺省走前进），每凑满一格在同一帧给出按下与抬起边沿；高精度滚轮的小数行数在会话内累积，帧末不清零，换会话时归零。此前 ABI 的滚轮事件会落到 `unsupported or invalid native input`，宿主随即把一次正常的滚动判为会话崩溃，而 Artemis 的 `[keyconfig]` 缺省表本来就按这两个键定义滚轮动作。
+
+脚本的 `[mouse] left=/top=` 在核心把自己移到的点写回输入快照后才转给宿主，因此紧接着的 `e:getMousePoint()` 读到的是新位置。原版引擎同步移动游标，脚本的正则模式是“读当前点、加一个固定步长、再发 `[mouse]`”，十步累积到按钮中心；宿主要到下一次指针事件才能回投真实位置，若核心不同步快照，每一步都从同一旧点起算，指针只走完十分之一步就停在错误位置。单轴请求只改该轴，另一轴保持快照里的值。
+
+宿主的指针事件如果是回投脚本刚设过的点（含 3 舞台像素的取整误差、一秒之内），核心只当作回显而不覆盖快照：采纳它会让快照退回上一步，追尾动画因此重复同一步。`mouse_reset` 会把游标“停”到 `(舞台宽, 舞台高)` 再挪回原位，这种越界坐标只写进快照、不转发给宿主，系统光标不会真的飞到右下角。
+
+文本再现标签（`var system=get_message_tags` / `get_backlog_tags`）不再序列化成 `[font size="40"]` 这类标签源码，而是 `标签名,键,值,…` 的令牌串，与脚本用 `explode(",", …)` 两两取参数的读法一致。部分作品的文字排版脚本靠它读取正在生效的 `size`、`spacebottom` 等字体参数，括号写法会让这些查询返回无法解析的字符串。`get_message_tags` 遇到 `id` 为空或 `0`（未定义变量哨兵）时落到当前消息层，让未收到 `[chgmsg]` 前就查询的脚本也能拿到本页标签。
 
 原生 `[dialog]` 的 `dialog_show` 改由 Host 的 `WINDOW_MODAL` 呈现：标题、正文、`hasCancel` 决定 OK/Cancel 按钮，`textfield` 映射为 `MODAL_TEXT_INPUT` 并带初值；答复经核心原有 `submit_dialog_response(accepted, text)` 写回。Host 取消模态视为 Cancel，会话取消时不提交答复。行为对应上游 [Art3m1s `submitDialog`](https://github.com/Alphaly2K/Art3m1s/blob/2234686b9ccde9a4d6721ff0bfe8cf5364472bf7/lib/engine/backends/art3m1s_engine_runtime.dart)。`[exit]` 与 Lua `e:exit()` 由会话以 `SESSION_FINISHED` 结束，不退出进程；`[exit]` 不阻塞脚本，同帧随后排队的 UI 不再呈现。`[yesno]` 在核心中既不发 UI 命令也无答复入口，维持原状。会话级回归（`tests/lifecycle.rs`，需真实 GPU 与音频，默认 `#[ignore]`）以合成 PF6 覆盖 exit、`e:exit()`、确认后退出与取消后继续运行。
 
@@ -92,4 +100,3 @@ Linux 通过 `$ORIGIN` 加载同目录 FFmpeg，并用 Cargo 原生报告定位�
 已观察到真实窗口可以启动会话，并曾取得实际前台焦点；日志出现字体加载、Ogg 解码和私有自动存档。随后仅得到 `SHINKI_EMU_SESSION_FAILED` 与 `SHINKI_EMU_ARTEMIS_CLOSED`，没有具体底层错误，故保留为未归因失败，不认定可玩流程通过，也不归入旧 PF8/AVIO/onLoad 问题。停止自动化后不继续复现，不主动关闭用户窗口；仍由窗口引用的私有游戏和 runtime 保留，错误日志留在 ignored 工作区。
 
 严格最小钩子仍待上游修复合并。许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-

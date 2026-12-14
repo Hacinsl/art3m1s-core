@@ -17,7 +17,7 @@ use art3m1s_core::host_files::HostResources;
 use art3m1s_core::media::MediaSource;
 use serde::Deserialize;
 
-use crate::audio::{Channel, MixerCommand, SourcePair};
+use crate::audio::{BaseSource, Channel, MixerCommand, SourcePair};
 
 /// Wire envelope pushed by the core's `push_media`.
 #[derive(Deserialize)]
@@ -279,11 +279,12 @@ fn parse_ui(bytes: &[u8]) -> NativeResult<WindowCommand> {
             autohide: Option<u64>,
         }
         let mouse: Mouse = parse(envelope.payload)?;
+        let (visible, autohide_ms) = pointer_policy(mouse.hide, mouse.autohide);
         Ok(WindowCommand::Pointer {
             x: mouse.left,
             y: mouse.top,
-            visible: mouse.hide.map(|hide| hide == 0),
-            autohide_ms: mouse.autohide,
+            visible,
+            autohide_ms,
         })
     } else {
         Err(error::invalid(
@@ -295,6 +296,38 @@ fn parse_ui(bytes: &[u8]) -> NativeResult<WindowCommand> {
         ))
     }
 }
+/// Idle delay used when the script enables cursor hiding without a duration.
+///
+/// Artemis drives `[mouse]` from one config item whose values are either -1
+/// (never hide), 0 (unset) or a timeout in milliseconds, and the unset default
+/// arrives as `hide=1, autohide=0`. Reading nonzero `hide` as "hide right now"
+/// would leave the pointer invisible for the whole session, because the script
+/// layer has no way to draw a cursor of its own. A one-second idle delay is the
+/// shortest value the configurable options offer, so it is the least surprising
+/// substitute for "the engine default".
+const DEFAULT_IDLE_HIDE_MS: u64 = 1000;
+
+/// Maps an Artemis `[mouse]` request to host pointer policy.
+///
+/// `hide` selects idle auto-hiding instead of an immediate visibility change:
+/// `0` is an explicit request to keep the pointer visible, a nonzero value only
+/// enables auto-hiding (with `autohide` or [`DEFAULT_IDLE_HIDE_MS`]). `null`
+/// leaves the host setting untouched, as the native contract promises.
+fn pointer_policy(hide: Option<i32>, autohide: Option<u64>) -> (Option<bool>, Option<u64>) {
+    match hide {
+        Some(0) => (Some(true), autohide),
+        Some(_) => (
+            None,
+            Some(
+                autohide
+                    .filter(|ms| *ms > 0)
+                    .unwrap_or(DEFAULT_IDLE_HIDE_MS),
+            ),
+        ),
+        None => (None, autohide),
+    }
+}
+
 fn invalid() -> NativeError {
     error::invalid(
         "SHINKI_EMU_ARTEMIS_MEDIA_COMMAND",
@@ -318,7 +351,7 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
                 id: p.id,
                 channel: Channel::Video,
                 sources: SourcePair {
-                    base: Arc::new(VideoAudioSource::open(&p.path)?),
+                    base: BaseSource::Media(Arc::new(VideoAudioSource::open(&p.path)?)),
                     loop_file: None,
                 },
                 loop_play: p.r#loop,
@@ -355,10 +388,12 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
             } else {
                 0
             };
+            // 缺失的音频资源不终止会话：改用静音占位，播放仍会产生完成通知。
+            let sources = resolve_sources(&p, resources)?;
             MixerCommand::Play {
                 id,
                 channel,
-                sources: resolve_sources(&p, resources)?,
+                sources,
                 loop_play: p.r#loop,
                 gain: compat_gain(p.gain),
                 pan: compat_pan(p.pan),
@@ -399,20 +434,45 @@ fn parse_media(bytes: &[u8], resources: &HostResources) -> NativeResult<Vec<Mixe
     };
     Ok(vec![command])
 }
+/// 解析播放命令引用的音频资源。基础资源缺失时改用静音占位，循环资源缺失只丢弃
+/// 循环点。解码与设备故障仍以 `SHINKI_EMU_ARTEMIS_AUDIO_SOURCE` 失败。
 fn resolve_sources(p: &PlayPayload, resources: &HostResources) -> NativeResult<SourcePair> {
-    let open = |path: &str| -> NativeResult<Arc<dyn MediaSource>> {
-        resources
-            .open_media_source(path)
-            .map_err(|e| error::invalid("SHINKI_EMU_ARTEMIS_AUDIO_SOURCE", e.to_string()))
+    let open = |path: &str| -> NativeResult<Option<Arc<dyn MediaSource>>> {
+        match resources.open_media_source(path) {
+            Ok(source) => Ok(Some(source)),
+            Err(message) if art3m1s_core::host_files::is_missing_resource(&message) => Ok(None),
+            Err(message) => Err(error::invalid("SHINKI_EMU_ARTEMIS_AUDIO_SOURCE", message)),
+        }
+    };
+    let path = p.resolved_file.as_deref().unwrap_or(&p.file);
+    let Some(base) = open(path)? else {
+        tracing::warn!(
+            event = "shinki.emu.artemis.audio_source_missing",
+            resource = path,
+            "playing silence for a missing audio resource"
+        );
+        return Ok(SourcePair {
+            base: BaseSource::Silent,
+            loop_file: None,
+        });
+    };
+    let loop_file = match p.resolved_loop_file.as_deref().or(p.loop_file.as_deref()) {
+        Some(loop_path) => {
+            let source = open(loop_path)?;
+            if source.is_none() {
+                tracing::warn!(
+                    event = "shinki.emu.artemis.audio_source_missing",
+                    resource = loop_path,
+                    "ignoring a missing loop point"
+                );
+            }
+            source
+        }
+        None => None,
     };
     Ok(SourcePair {
-        base: open(p.resolved_file.as_deref().unwrap_or(&p.file))?,
-        loop_file: p
-            .resolved_loop_file
-            .as_deref()
-            .or(p.loop_file.as_deref())
-            .map(open)
-            .transpose()?,
+        base: BaseSource::Media(base),
+        loop_file,
     })
 }
 fn channel_of(name: &str) -> Option<Channel> {

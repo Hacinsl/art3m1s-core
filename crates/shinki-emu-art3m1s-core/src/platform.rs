@@ -458,4 +458,74 @@ mod tests {
             "SHINKI_EMU_ARTEMIS_PLATFORM"
         );
     }
+
+    #[test]
+    fn pointer_request_separates_visibility_from_the_idle_policy() {
+        struct Host {
+            seen: Option<(u32, u32, i32, i32, u64)>,
+        }
+        unsafe extern "C" fn pointer(
+            context: *mut std::ffi::c_void,
+            request: *const WindowRequest,
+            _: *mut WindowResult,
+            _: *mut Error,
+        ) -> Status {
+            let host = unsafe { &mut *context.cast::<Host>() };
+            let request = unsafe { &*request };
+            host.seen = Some((
+                request.kind,
+                request.flags,
+                request.x,
+                request.y,
+                request.autohide_ms,
+            ));
+            OK
+        }
+        let mut host = Host { seen: None };
+        let platform = Platform(
+            WindowService {
+                context: (&mut host as *mut Host).cast(),
+                request: Some(pointer),
+                invalidate: None,
+            },
+            CancellationService {
+                context: std::ptr::null_mut(),
+                is_cancelled: None,
+            },
+        );
+        let idle = WindowCommand::Pointer {
+            x: Some(12),
+            y: None,
+            visible: None,
+            autohide_ms: Some(1000),
+        };
+        assert!(request(platform, idle, 1, 1, 1).unwrap().is_continue());
+        assert_eq!(
+            host.seen.take().unwrap(),
+            (
+                WINDOW_POINTER,
+                POINTER_SET_X | POINTER_SET_AUTOHIDE,
+                12,
+                0,
+                1000
+            )
+        );
+        let shown = WindowCommand::Pointer {
+            x: None,
+            y: None,
+            visible: Some(true),
+            autohide_ms: None,
+        };
+        assert!(request(platform, shown, 1, 1, 2).unwrap().is_continue());
+        assert_eq!(
+            host.seen.take().unwrap(),
+            (
+                WINDOW_POINTER,
+                POINTER_SET_VISIBILITY | POINTER_VISIBLE,
+                0,
+                0,
+                0
+            )
+        );
+    }
 }

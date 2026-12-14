@@ -14,9 +14,17 @@ pub(crate) enum Channel {
     Voice,
     Video,
 }
+/// 播放命令引用的基础音源。资源缺失时用 `Silent` 占位，播放仍会正常结束并
+/// 产生完成通知，避免等待该声音的脚本永久挂起。
+#[derive(Clone)]
+pub(crate) enum BaseSource {
+    Media(Arc<dyn MediaSource>),
+    Silent,
+}
+
 #[derive(Clone)]
 pub(crate) struct SourcePair {
-    pub base: Arc<dyn MediaSource>,
+    pub base: BaseSource,
     pub loop_file: Option<Arc<dyn MediaSource>>,
 }
 pub(crate) enum MixerCommand {

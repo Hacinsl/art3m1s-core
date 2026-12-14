@@ -1,13 +1,13 @@
 use super::*;
 use kira::{
-    AudioManager, AudioManagerSettings, Decibels, Panning, Tween,
+    AudioManager, AudioManagerSettings, Decibels, Frame, Panning, Tween,
     backend::{
         Backend, DefaultBackend,
         mock::{MockBackend, MockBackendSettings},
     },
     sound::{
         PlaybackState,
-        static_sound::{StaticSoundData, StaticSoundHandle},
+        static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
     },
     track::{TrackBuilder, TrackHandle},
 };
@@ -45,6 +45,18 @@ fn fail() -> NativeError {
         "SHINKI_EMU_ARTEMIS_AUDIO_MIXER",
         "audio mixer capacity or data limit exceeded",
     )
+}
+/// 缺失资源的占位音源。长度只需短到不影响后续流程，关键是要正常播完并
+/// 走完 `voices` 的完成通知路径。
+fn silent_data() -> StaticSoundData {
+    const SAMPLE_RATE: u32 = 48_000;
+    const FRAMES: usize = SAMPLE_RATE as usize / 10;
+    StaticSoundData {
+        sample_rate: SAMPLE_RATE,
+        frames: vec![Frame::ZERO; FRAMES].into(),
+        settings: StaticSoundSettings::default(),
+        slice: None,
+    }
 }
 fn decode(
     source: &dyn MediaSource,
@@ -201,13 +213,20 @@ fn run_manager<B: Backend>(
                     if voices.len() >= 64 {
                         return Err(fail());
                     }
-                    let Some(mut data) = decode(
-                        sources.base.as_ref(),
-                        &state.cancelled,
-                        (32 * 1024 * 1024usize).saturating_sub(used),
-                    )?
-                    else {
-                        return Ok(());
+                    let silent = matches!(sources.base, BaseSource::Silent);
+                    let mut data = match &sources.base {
+                        BaseSource::Silent => silent_data(),
+                        BaseSource::Media(source) => {
+                            let Some(data) = decode(
+                                source.as_ref(),
+                                &state.cancelled,
+                                (32 * 1024 * 1024usize).saturating_sub(used),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            data
+                        }
                     };
                     let intro_frames = data.frames.len();
                     if let Some(source) = sources.loop_file {
@@ -226,10 +245,10 @@ fn run_manager<B: Backend>(
                         let mut frames = data.frames.to_vec();
                         frames.extend_from_slice(&loop_data.frames);
                         data.frames = frames.into();
-                        if loop_play {
+                        if loop_play && !silent {
                             data = data.loop_region(start..);
                         }
-                    } else if loop_play {
+                    } else if loop_play && !silent {
                         data = data.loop_region(..);
                     }
                     let frames = data.frames.len();

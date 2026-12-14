@@ -2,10 +2,12 @@
 use crate::error::{self, NativeResult};
 use art3m1s_core::runtime::CoreRuntime;
 use shinki_emu_abi::*;
+#[derive(Debug)]
 pub(crate) enum Input {
     Key(u32, bool),
     Move(f64, f64, FrameIdentity),
     Button(u32, bool, f64, f64, FrameIdentity),
+    Wheel(f64),
     Window(WindowState),
 }
 pub(crate) unsafe fn decode(event: &InputEvent) -> NativeResult<Input> {
@@ -38,6 +40,12 @@ pub(crate) unsafe fn decode(event: &InputEvent) -> NativeResult<Input> {
                 };
                 Input::Button(code, event.pressed != 0, event.x, event.y, event.displayed)
             }
+        }
+        INPUT_WHEEL => {
+            if !event.x.is_finite() || !event.y.is_finite() {
+                return Err(invalid());
+            }
+            Input::Wheel(event.y)
         }
         INPUT_WINDOW => {
             if event.window.focused > 1
@@ -104,6 +112,7 @@ pub(crate) fn apply(
                 rt.feed_click();
             }
         }
+        Input::Wheel(delta_y) => rt.feed_wheel(delta_y),
         Input::Window(_) => unreachable!("window state is handled by the native scheduler"),
     }
     Ok(())
@@ -173,4 +182,69 @@ fn key(name: &str) -> Option<u32> {
             return None;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, decode};
+    use shinki_emu_abi::{
+        Bytes, FrameIdentity, INPUT_WHEEL, InputEvent, WindowState, BUTTON_PRIMARY,
+    };
+
+    fn event() -> InputEvent {
+        InputEvent {
+            kind: 0,
+            pressed: 0,
+            repeat: 0,
+            button: 0,
+            physical_key: Bytes::EMPTY,
+            logical_key: Bytes::EMPTY,
+            x: 0.0,
+            y: 0.0,
+            displayed: FrameIdentity::default(),
+            window: WindowState {
+                drawable_width: 0,
+                drawable_height: 0,
+                scale_factor: 1.0,
+                focused: 0,
+                suspended: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn wheel_events_are_accepted_as_line_detents() {
+        let mut wheel = event();
+        wheel.kind = INPUT_WHEEL;
+        wheel.y = -1.5;
+        match unsafe { decode(&wheel) }.expect("wheel must decode") {
+            Input::Wheel(delta_y) => assert_eq!(delta_y, -1.5),
+            _ => panic!("wheel decoded as another input"),
+        }
+    }
+
+    #[test]
+    fn non_finite_wheel_deltas_are_rejected() {
+        let mut wheel = event();
+        wheel.kind = INPUT_WHEEL;
+        wheel.y = f64::INFINITY;
+        let error = unsafe { decode(&wheel) }.expect_err("infinite delta must fail");
+        assert_eq!(error.code, "SHINKI_EMU_ARTEMIS_INPUT");
+
+        wheel.y = 0.0;
+        wheel.x = f64::NAN;
+        assert!(unsafe { decode(&wheel) }.is_err());
+    }
+
+    #[test]
+    fn unknown_kinds_and_buttons_stay_invalid() {
+        let unknown = event();
+        let error = unsafe { decode(&unknown) }.expect_err("kind 0 is not an input");
+        assert_eq!(error.code, "SHINKI_EMU_ARTEMIS_INPUT");
+
+        let mut button = event();
+        button.kind = shinki_emu_abi::INPUT_POINTER_BUTTON;
+        button.button = BUTTON_PRIMARY + 0x10;
+        assert!(unsafe { decode(&button) }.is_err());
+    }
 }

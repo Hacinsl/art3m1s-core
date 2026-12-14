@@ -15,9 +15,53 @@ fn rejects_video_without_fabricating_completion() {
     events.set_enabled(false);
 }
 #[test]
-fn missing_audio_and_loop_resource_are_errors() {
+fn missing_audio_source_plays_silence_to_keep_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let resources = HostResources::new();
+    resources.mount_directory(directory.path()).unwrap();
+    let commands = parse_media(
+        br#"{"kind":"audio_se_play","payload":{"id":"boot","file":"sound/sysse/none.ogg"}}"#,
+        &resources,
+    )
+    .unwrap();
+    assert!(matches!(
+        &commands[..],
+        [MixerCommand::Play {
+            sources: SourcePair {
+                base: BaseSource::Silent,
+                loop_file: None,
+            },
+            ..
+        }]
+    ));
+}
+#[test]
+fn missing_loop_file_keeps_the_play_without_a_loop_point() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("intro.ogg"), b"intro").unwrap();
+    let resources = HostResources::new();
+    resources.mount_directory(directory.path()).unwrap();
+    let commands = parse_media(
+        br#"{"kind":"audio_bgm_play","payload":{
+            "file":"intro.ogg","loop_file":"missing-loop.ogg","loop":true
+        }}"#,
+        &resources,
+    )
+    .unwrap();
+    assert!(matches!(
+        &commands[..],
+        [MixerCommand::Play {
+            sources: SourcePair {
+                loop_file: None,
+                ..
+            },
+            ..
+        }]
+    ));
+}
+#[test]
+fn invalid_audio_commands_are_still_rejected() {
     for payload in [
-        r#"{"kind":"audio_bgm_play","payload":{"file":"missing.ogg"}}"#,
         r#"{"kind":"audio_set_volume","payload":{"channel":"unknown","value":1}}"#,
         r#"{"kind":"audio_bgm_pan","payload":{"pan":"bad"}}"#,
     ] {
@@ -131,7 +175,7 @@ fn native_mouse_preserves_nulls_and_pending_caption() {
         Some(WindowCommand::Pointer {
             x: Some(12),
             y: None,
-            visible: Some(false),
+            visible: None,
             autohide_ms: Some(1000)
         })
     ));
@@ -149,11 +193,14 @@ fn native_mouse_preserves_nulls_and_pending_caption() {
 }
 
 #[test]
-fn native_mouse_distinguishes_explicit_visibility_from_idle_policy() {
+fn native_mouse_treats_nonzero_hide_as_idle_policy() {
     for (payload, expected_visible, expected_autohide) in [
         (r#"{"hide":0}"#, Some(true), None),
-        (r#"{"hide":1}"#, Some(false), None),
-        (r#"{"hide":-1}"#, Some(false), None),
+        (r#"{"hide":0,"autohide":1000}"#, Some(true), Some(1000)),
+        (r#"{"hide":1}"#, None, Some(1000)),
+        (r#"{"hide":1,"autohide":0}"#, None, Some(1000)),
+        (r#"{"hide":1,"autohide":5000}"#, None, Some(5000)),
+        (r#"{"hide":-1}"#, None, Some(1000)),
         (r#"{"autohide":1000}"#, None, Some(1000)),
         (r#"{"autohide":0}"#, None, Some(0)),
         (r#"{"hide":null,"autohide":null}"#, None, None),
@@ -169,8 +216,8 @@ fn native_mouse_distinguishes_explicit_visibility_from_idle_policy() {
             panic!("mouse configuration must remain a pointer command");
         };
         assert_eq!((x, y), (None, None));
-        assert_eq!(visible, expected_visible);
-        assert_eq!(autohide_ms, expected_autohide);
+        assert_eq!(visible, expected_visible, "payload {payload}");
+        assert_eq!(autohide_ms, expected_autohide, "payload {payload}");
     }
 }
 
@@ -202,8 +249,11 @@ fn native_video_audio_keeps_an_open_source_after_temporary_cleanup() {
     assert_eq!(*channel, Channel::Video);
     assert!(*loop_play);
     assert!(!path.exists());
+    let BaseSource::Media(base) = &sources.base else {
+        panic!("video audio must keep its source open");
+    };
     let mut bytes = [0; 5];
-    assert_eq!(sources.base.read_at(7, &mut bytes).unwrap(), 5);
+    assert_eq!(base.read_at(7, &mut bytes).unwrap(), 5);
     assert_eq!(&bytes, b"audio");
     let stop = parse_media(
         br#"{"kind":"video_audio_stop","payload":{"id":null}}"#,
