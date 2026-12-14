@@ -1,6 +1,6 @@
 # Artemis 第三方说明
 
-Art3m1s Core 来源于 Alphaly2K/art3m1s-core，采用 MPL-2.0。公开 fork 为 [`Project-Shinkirou/art3m1s-core`](https://github.com/Project-Shinkirou/art3m1s-core) 的 `shinki-android-isolation` 分支，基于上游 `6a12864cc8387e4b98e09017a9697ec239c386d8`，包含归属标签 `v0.4.0-fix.1`。本适配 crate 与核心同属该 fork，采用 MPL-2.0；完整许可证见仓库根 [LICENSE](../../LICENSE)。
+The [Shinki adapter](https://github.com/Project-Shinkirou/art3m1s-core/tree/shinki) and [upstream Artemis engine](https://github.com/Alphaly2K/art3m1s-core/tree/eead53799b3add392d8acd7a6f15a26e59147330) are distributed under MPL-2.0. See the [license](../../LICENSE) and [modification record](MODIFICATIONS.md).
 
 其内部 PF8 库来自 sakarie9/pfs-rs，采用 MIT，保留 [原许可证](../pf8/LICENSE)。其他内部依赖继续保留各自许可证和归属，不因 Family 适配改变授权。
 

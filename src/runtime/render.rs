@@ -55,6 +55,7 @@ impl CoreRuntime {
             profile.transition_capture_ns = crate::profiler::FrameProfile::elapsed(capture_started);
         }
 
+        drop(pipeline);
         let build_started = profile.mark();
         // glyph 点击等待图标：进入点击等待（Generic/Generic0）且文本已全部显出时，
         // 把等待图标图层移动到最后一个字符旁并显示；否则隐藏。每帧驱动，避免依赖
@@ -162,19 +163,6 @@ impl CoreRuntime {
     }
 
     pub(super) fn read_current_frame_into(&mut self, out_pixels: &mut [u8]) -> usize {
-        match self.try_read_current_frame_into(out_pixels) {
-            Ok(written) => written,
-            Err(error) => {
-                crate::core_warn!("[runtime] GPU readback failed: {error}");
-                0
-            }
-        }
-    }
-
-    pub(super) fn try_read_current_frame_into(
-        &mut self,
-        out_pixels: &mut [u8],
-    ) -> Result<usize, String> {
         let render_size = self
             .gpu
             .render_dimensions()
@@ -182,16 +170,27 @@ impl CoreRuntime {
                 dimensions.render_size
             });
         if render_size == Extent2D::new(self.stage_w, self.stage_h) {
-            return self
+            return match self
                 .gpu
-                .readback(FrameTarget::Main, render_size, out_pixels);
+                .readback(FrameTarget::Main, render_size, out_pixels)
+            {
+                Ok(written) => written,
+                Err(error) => {
+                    crate::core_warn!("[runtime] GPU readback failed: {error}");
+                    0
+                }
+            };
         }
-        let scene = self.gpu.readback_owned(FrameTarget::Main, render_size)?;
-        let expected = Extent2D::new(self.stage_w, self.stage_h)
-            .rgba8_len()
-            .ok_or_else(|| "stage RGBA8 length overflow".to_string())?;
+
+        let Ok(scene) = self.gpu.readback_owned(FrameTarget::Main, render_size) else {
+            crate::core_warn!("[runtime] scaled SceneColor readback failed");
+            return 0;
+        };
+        let Some(expected) = Extent2D::new(self.stage_w, self.stage_h).rgba8_len() else {
+            return 0;
+        };
         if out_pixels.len() < expected {
-            return Err("frame output buffer is too small".into());
+            return 0;
         }
         if !resize_rgba_linear(
             &scene,
@@ -199,9 +198,10 @@ impl CoreRuntime {
             &mut out_pixels[..expected],
             Extent2D::new(self.stage_w, self.stage_h),
         ) {
-            return Err("scaled SceneColor has an invalid RGBA8 length".into());
+            crate::core_warn!("[runtime] scaled SceneColor has an invalid RGBA8 length");
+            return 0;
         }
-        Ok(expected)
+        expected
     }
 
     /// 用上一帧场景重建转场源画面。

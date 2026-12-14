@@ -5,7 +5,8 @@
 //! backend-neutral resource identifiers.
 
 use crate::backend::{
-    AssetSource, BackendCapabilities, BackendInfo, BackendKind, BackendStability, Extent2D,
+    AssetSource, BackendCapabilities, BackendInfo, BackendKind, BackendStability,
+    CachedAssetSource, Extent2D,
     ExternalImage, ExternalImageKind, ExternalTextureHandle, FrameCapture, FrameTarget, GpuBackend,
     GpuProfileStats, GpuSyncKind, GpuSyncToken, NativeSurface, NativeSurfaceKind, RenderRegion,
     RenderTarget, RenderTargetDesc, RenderTargetId, ResourceOwnership, ShaderCompileError,
@@ -357,6 +358,7 @@ pub struct MetalBackend {
     main_target: PrivateRenderTarget,
     scene_size: Extent2D,
     output_size: Extent2D,
+    offscreen_output: Option<Extent2D>,
     post_process: PostProcessPipeline,
     metalfx_supported: bool,
     spatial_scaler: Option<MetalFxSpatialScaler>,
@@ -373,7 +375,7 @@ pub struct MetalBackend {
     angle_effects: Option<super::gl::GlBackend>,
     #[cfg(all(target_os = "macos", feature = "metal-dxvk"))]
     dxvk: Option<dxvk::Effects>,
-    source: Option<Box<AssetSource>>,
+    source: Option<CachedAssetSource>,
     surface: Option<MetalSurface>,
     next_texture_id: u64,
     next_target_id: u64,
@@ -478,6 +480,7 @@ impl MetalBackend {
             main_target,
             scene_size: Extent2D::new(width, height),
             output_size: Extent2D::new(width, height),
+            offscreen_output: None,
             post_process: PostProcessPipeline::default(),
             metalfx_supported,
             spatial_scaler: None,
@@ -1540,7 +1543,7 @@ impl TextureProvider for MetalBackend {
         }
 
         if let Some(source) = &self.source {
-            let bytes = source(name)?;
+            let bytes = source.read(name)?;
             if let Some((width, height, rgba)) = decode_rgba(&bytes) {
                 let desc = TextureDesc::sampled_rgba8(width, height);
                 return self
@@ -1711,7 +1714,7 @@ impl TextureProvider for MetalBackend {
             return Some((texture.info.width, texture.info.height, rgba.clone()));
         }
         let source = self.source.as_ref()?;
-        decode_rgba(&source(name)?)
+        decode_rgba(&source.read(name)?)
     }
 }
 
@@ -1858,7 +1861,7 @@ impl GpuBackend for MetalBackend {
         let had_surface = self.surface.is_some();
         self.scene_size = extent;
         if !had_surface {
-            self.output_size = extent;
+            self.output_size = self.offscreen_output.unwrap_or(extent);
         }
         let target_extent = self
             .post_process
@@ -1867,12 +1870,20 @@ impl GpuBackend for MetalBackend {
         Ok(())
     }
 
-    fn set_offscreen_extent(&mut self, extent: Extent2D) -> Result<(), String> {
-        if extent.is_empty() || self.surface.is_some() {
-            return Err("custom extent requires a nonempty offscreen target".into());
+    fn set_offscreen_extent(&mut self, extent: Option<Extent2D>) -> Result<(), String> {
+        if self.surface.is_some() {
+            return Err("custom offscreen extent requires no native surface".into());
         }
-        self.replace_scene_target(extent)?;
-        self.output_size = extent;
+        if extent.is_some_and(|extent| extent.is_empty()) {
+            return Err("empty Metal offscreen extent".into());
+        }
+        let output = extent.unwrap_or(self.scene_size);
+        let render_size = self.post_process.resolve_render_size(self.scene_size, output);
+        if render_size != self.main_target.extent {
+            self.replace_scene_target(render_size)?;
+        }
+        self.offscreen_output = extent;
+        self.output_size = output;
         Ok(())
     }
 
@@ -2107,7 +2118,7 @@ impl GpuBackend for MetalBackend {
         }
         self.names.clear();
         self.render_targets.clear();
-        self.source = Some(source);
+        self.source = Some(CachedAssetSource::new(source));
     }
 
     fn cached_texture_info(&self, name: &str) -> Option<TextureInfo> {
@@ -2472,7 +2483,7 @@ impl GpuBackend for MetalBackend {
 
     fn clear_native_surface(&mut self) {
         self.surface = None;
-        self.output_size = self.scene_size;
+        self.output_size = self.offscreen_output.unwrap_or(self.scene_size);
         let extent = self
             .post_process
             .resolve_render_size(self.scene_size, self.output_size);
@@ -4378,6 +4389,32 @@ mod tests {
                 height: 20,
             })
         );
+    }
+
+    #[test]
+    fn offscreen_extent_survives_stage_resize() {
+        let mut backend = match MetalBackend::new(64, 32) {
+            Ok(backend) => backend,
+            Err(error) if error == "Metal system device is unavailable" => return,
+            Err(error) => panic!("{error}"),
+        };
+        let render_size = |backend: &MetalBackend| backend.render_dimensions().unwrap().render_size;
+
+        backend
+            .set_offscreen_extent(Some(Extent2D::new(256, 128)))
+            .unwrap();
+        assert_eq!(render_size(&backend), Extent2D::new(256, 128));
+        backend.resize(Extent2D::new(80, 40)).unwrap();
+        assert_eq!(render_size(&backend), Extent2D::new(256, 128));
+
+        backend
+            .set_offscreen_extent(Some(Extent2D::new(16, 8)))
+            .unwrap();
+        assert_eq!(render_size(&backend), Extent2D::new(80, 40));
+
+        backend.set_offscreen_extent(None).unwrap();
+        backend.resize(Extent2D::new(64, 32)).unwrap();
+        assert_eq!(render_size(&backend), Extent2D::new(64, 32));
     }
 
     #[test]

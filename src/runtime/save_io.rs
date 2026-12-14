@@ -341,6 +341,8 @@ impl CoreRuntime {
             data.call_stack.len(),
             waiting
         );
+        // Publish the context change only after all fallible restore steps succeeded.
+        self.timeline_reset = true;
         Ok(())
     }
 

@@ -202,9 +202,11 @@ impl CoreRuntime {
     /// formats require it.
     pub fn configure_post_process(&mut self, pipeline: PostProcessPipeline) -> Result<(), String> {
         let _host_scope = self.host.enter();
+        let before = self.raster_size();
         self.gpu.begin_access();
         let result = self.gpu.configure_post_process(pipeline);
         self.gpu.end_access();
+        self.invalidate_frame_if_raster_changed(before);
         result
     }
 
@@ -435,17 +437,30 @@ impl CoreRuntime {
         })
     }
 
+    /// Sets the offscreen output size while preserving stage coordinates. `0×0`
+    /// follows the stage size again. The raster never shrinks below the stage, so
+    /// hosts read the resulting size from [`Self::raster_size`].
     pub fn set_offscreen_resolution(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if self.raster_size() == (width, height) {
-            return Ok(());
-        }
-        self.gpu
-            .set_offscreen_extent(Extent2D::new(width, height))?;
-        self.last_submitted_frame = None;
-        self.frame_visual_dirty = true;
-        Ok(())
+        let _host_scope = self.host.enter();
+        let extent = (width != 0 || height != 0).then(|| Extent2D::new(width, height));
+        let before = self.raster_size();
+        self.gpu.begin_access();
+        let result = self.gpu.set_offscreen_extent(extent);
+        self.gpu.end_access();
+        self.invalidate_frame_if_raster_changed(before);
+        result
     }
 
+    /// A replaced SceneColor target starts empty, so damage-limited repaint would leave holes.
+    fn invalidate_frame_if_raster_changed(&mut self, before: (u32, u32)) {
+        if self.raster_size() != before {
+            self.last_rendered_scene = None;
+            self.last_submitted_frame = None;
+            self.frame_visual_dirty = true;
+        }
+    }
+
+    /// Size of the SceneColor target read by [`Self::try_capture_raster_into`].
     pub fn raster_size(&self) -> (u32, u32) {
         self.gpu
             .render_dimensions()
@@ -454,7 +469,9 @@ impl CoreRuntime {
             })
     }
 
-    pub fn try_capture_raster_into(&mut self, pixels: &mut [u8]) -> Result<(), String> {
+    /// Reads the most recently rendered SceneColor target without scaling it to the stage.
+    pub fn try_capture_raster_into(&mut self, pixels: &mut [u8]) -> Result<usize, String> {
+        let _host_scope = self.host.enter();
         let (width, height) = self.raster_size();
         let extent = Extent2D::new(width, height);
         let expected = extent.rgba8_len().ok_or("raster byte length overflow")?;
@@ -467,7 +484,7 @@ impl CoreRuntime {
         if result? != expected {
             return Err("GPU readback did not produce the complete raster".into());
         }
-        Ok(())
+        Ok(expected)
     }
 
     pub fn stage_width(&self) -> u32 {
@@ -513,17 +530,16 @@ impl CoreRuntime {
         if out_pixels.len() < self.pixel_buffer_size() {
             return 0;
         }
+
         let mut profile = self.begin_profile_frame();
+        // The backend preserves any host graphics state before runtime work.
         self.gpu.begin_access();
+
         self.advance_logic(delta_ms, &mut profile);
-        let repaint = match self.render_current_frame(&mut profile) {
-            Ok(repaint) => repaint,
-            Err(error) => {
-                crate::core_warn!("[runtime] begin GPU frame failed: {error}");
-                None
-            }
-        };
-        let written = if repaint.is_some() {
+        let written = if self.render_current_frame(&mut profile).unwrap_or_else(|error| {
+            crate::core_warn!("[runtime] begin GPU frame failed: {error}");
+            None
+        }).is_some() {
             let started = profile.mark();
             let written = self.read_current_frame_into(out_pixels);
             profile.readback_ns = crate::profiler::FrameProfile::elapsed(started);
@@ -531,46 +547,17 @@ impl CoreRuntime {
         } else {
             0
         };
+        // A render attempt consumes all visual invalidations accumulated by
+        // earlier logic-only ticks, even when the rebuilt draw list is equal.
         self.frame_visual_dirty = false;
         self.clear_input_edges();
+
+        // Restore the host graphics state after backend work.
         self.gpu.collect_retired_resources();
         self.gpu.end_access();
         self.finish_profile_frame(&mut profile);
+
         written
-    }
-
-    /// Submit native GPU rendering without allocating/capturing CPU pixels.
-    pub fn try_advance_frame(&mut self, delta_ms: u64) -> Result<bool, String> {
-        let mut profile = self.begin_profile_frame();
-        self.gpu.begin_access();
-        self.advance_logic(delta_ms, &mut profile);
-        let result = self
-            .render_current_frame(&mut profile)
-            .map(|region| region.is_some());
-        if result.is_ok() {
-            self.frame_visual_dirty = false;
-        }
-        self.clear_input_edges();
-        self.gpu.collect_retired_resources();
-        self.gpu.end_access();
-        self.finish_profile_frame(&mut profile);
-        result
-    }
-
-    /// Capture the latest completed native target without advancing VM/events.
-    pub fn try_capture_frame_into(&mut self, out_pixels: &mut [u8]) -> Result<usize, String> {
-        let expected = self.pixel_buffer_size();
-        if out_pixels.len() < expected {
-            return Err("frame output buffer is too small".into());
-        }
-        self.gpu.begin_access();
-        let result = self.try_read_current_frame_into(out_pixels);
-        self.gpu.end_access();
-        let written = result?;
-        if written != expected {
-            return Err("GPU readback did not produce the complete frame".into());
-        }
-        Ok(written)
     }
 
     /// Configures a host-owned output surface as the presentation target.
@@ -588,14 +575,25 @@ impl CoreRuntime {
 
     pub fn clear_native_surface(&mut self) {
         let _host_scope = self.host.enter();
+        let before = self.raster_size();
         self.gpu.begin_access();
         self.gpu.clear_native_surface();
         self.gpu.end_access();
+        self.invalidate_frame_if_raster_changed(before);
     }
 
     /// Advances logic and presents a changed frame through the host texture.
     /// Returns `Ok(false)` when no visual update was necessary.
     pub fn advance_and_present(&mut self, delta_ms: u64) -> Result<bool, String> {
+        self.advance_gpu_frame(delta_ms, true)
+    }
+
+    /// Render once without a surface. Frame leases may delay readback.
+    pub fn try_advance_frame(&mut self, delta_ms: u64) -> Result<bool, String> {
+        self.advance_gpu_frame(delta_ms, false)
+    }
+
+    fn advance_gpu_frame(&mut self, delta_ms: u64, present: bool) -> Result<bool, String> {
         let _host_scope = self.host.enter();
         let mut profile = self.begin_profile_frame();
         self.gpu.begin_access();
@@ -604,6 +602,9 @@ impl CoreRuntime {
             let Some(repaint) = self.render_current_frame(&mut profile)? else {
                 return Ok(false);
             };
+            if !present {
+                return Ok(true);
+            }
             let present_started = profile.mark();
             self.gpu.present(repaint.damage())?;
             profile.present_ns = crate::profiler::FrameProfile::elapsed(present_started);

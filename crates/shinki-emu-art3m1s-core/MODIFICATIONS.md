@@ -1,6 +1,10 @@
 # Artemis 上游差异
 
-## 固定来源
+## Native rendering
+
+The adapter follows [upstream eead5379](https://github.com/Alphaly2K/art3m1s-core/tree/eead53799b3add392d8acd7a6f15a26e59147330). It uses the upstream offscreen raster size, resize invalidation, shader parsing and exact SceneColor readback. The windowed and embedded paths share one frame advance. The embedded path skips presentation and can defer readback while frame leases are occupied.
+
+## 历史来源
 
 - 上游：[Alphaly2K/art3m1s-core](https://github.com/Alphaly2K/art3m1s-core)；fork：[Project-Shinkirou/art3m1s-core](https://github.com/Project-Shinkirou/art3m1s-core)。迁移起点来自 fork 的 `shinki-android-isolation` 分支。
 - 稳定版 `v0.4.0`（`d47e15e54e46fecfb99a0244c9fe7a4243cac895`）发布于 2026-09-09 14:40:30 UTC。最新稳定版 `v0.4.0-fix.1`（`13bbc8bf2bc36556f9037a65a4fcc3a8c239d07a`）发布于 2026-09-10 07:33:50 UTC，是前者的直接子提交，也是 fork 迁移起点 `a761f0926ee3c7280d696c8c36763500cd319194` 的祖先。两者之间的一笔提交增加了后端无关的视频表面导入（GL、Metal、Vulkan）、运行时图层接口及 C ABI；改用 `v0.4.0` 会退回这套行为。独立构建保留 `v0.4.0-fix.1` 归属及迁移起点，不合入私有渲染提交。
@@ -15,7 +19,7 @@ Android 动态核心通过 `CoreApi.extension("shinki.emu.android_context", 1)` 
 
 | 类别 | 当前内容 | 处置 |
 | --- | --- | --- |
-| 输出钩子 | fallible `try_advance_frame` / `try_capture_frame_into`，推进与捕获分离 | 原生 owner 自主调度；统一 C ABI 交付三个有界槽的不可变 CPU lease |
+| 输出钩子 | fallible `try_advance_frame` / `try_capture_raster_into`，推进与捕获分离 | 原生 owner 自主调度；统一 C ABI 交付三个有界槽的不可变 CPU lease |
 | 生命周期 | 视频音频提取归播放实例所有；停止/替换/关闭取消并 join，清理临时 WAV | 保留必要边界，与通用 AVIO 修复分开 |
 | 原生功能修复 | PF8 路径分隔符、AVIO 释放与所有权、onLoad 等待归属 | 独立 PR #5/#7/#9 均已复现失败前/通过后，等待上游合并 |
 | 产品策略 | 显式 `NativeVulkanHardware` 选择 Discrete/Integrated/Virtual，拒绝 CPU/未知 adapter | 原 `NativeVulkan`/`PlatformDefault`、FFI 映射及默认设备排序保留 |

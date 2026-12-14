@@ -3,8 +3,8 @@
   "release_sequence": 14,
   "upstream_identity": {
     "repo": "https://github.com/Alphaly2K/art3m1s-core",
-    "ref_kind": "tag",
-    "ref_name": "v0.4.0-fix.1",
-    "commit": "13bbc8bf2bc36556f9037a65a4fcc3a8c239d07a"
+    "ref_kind": "branch",
+    "ref_name": "master",
+    "commit": "eead53799b3add392d8acd7a6f15a26e59147330"
   }
 }
