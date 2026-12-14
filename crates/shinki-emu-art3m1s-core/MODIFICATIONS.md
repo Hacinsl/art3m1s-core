@@ -83,7 +83,7 @@ Manager 的 `HostPointer` 统一管理原生光标可见性，Slint 游戏区域
 python .shinki/core-ci.py --target x86_64-pc-windows-msvc --mode standalone --out ../artemis-build-input
 ```
 
-`shinki-emu-abi`、`shinki-emu-sdk`、`shinki-emu-build` 及 FFmpeg 构建辅助固定在 `Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定 `4d990f745d3605142240cb897063af12e20f7c2d` 对旧仓库的引用由适配器 manifest 重定向到同一 CoreKit revision。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、Kira 0.12.5 生命周期补丁及适配层的 CPAL 0.18.2 均沿用原锁。
+运行时 ABI、SDK 和适配器构建工具沿用 CoreKit `58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定和原生库准备由 CoreKit `9b95cce0a362d1167d360395fa3c23b1a1a9ca63` 的 ffmpeg-sys-next 9.0.1 提供。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、Kira 0.12.5 生命周期补丁及适配层的 CPAL 0.18.2 均沿用原锁。
 
 Linux 通过 `$ORIGIN` 加载同目录 FFmpeg，并用 Cargo 原生报告定位测试时的库，不使用系统 FFmpeg 替代。Android 本地把 `ANDROID_NDK_HOME` 设到对应 NDK；CI 从 SDK 选取或安装该 revision。Rust 链接、C/C++、shaderc、FFmpeg/vcpkg 与 bindgen 都以该 NDK 的 API 28 为准；CoreKit 从同一 NDK 解析运行库和许可。无需 cargo-ndk、Vulkan SDK 或 Android Java/AAR 项目。
 

@@ -52,9 +52,4 @@ modifications = "MODIFICATIONS.md"
 
 [patch.crates-io]
 kira = { git = "https://github.com/Project-Shinkirou/kira.git", rev = "d3b2c85160361adcd7c899bfd91c09b31cf7979c" }
-ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/rust-ffmpeg-sys", rev = "4d990f745d3605142240cb897063af12e20f7c2d" }
-
-# The product-pinned FFmpeg bindings still name the pre-split repository.
-[patch."https://github.com/Project-Shinkirou/ShinkiEMU"]
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }
-shinki-emu-ffmpeg = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }
+ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "9b95cce0a362d1167d360395fa3c23b1a1a9ca63" }

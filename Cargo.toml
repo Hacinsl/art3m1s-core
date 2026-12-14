@@ -84,10 +84,5 @@ glow = "0.16"
 exclude = ["crates/shinki-emu-art3m1s-core"]
 
 [patch.crates-io]
-ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/rust-ffmpeg-sys", rev = "4d990f745d3605142240cb897063af12e20f7c2d" }
+ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "9b95cce0a362d1167d360395fa3c23b1a1a9ca63" }
 mlua-sys = { git = "https://github.com/mlua-rs/mlua", rev = "ff96ed786295cae96f43ef1372bd22be0fbf7866" }
-
-# The product-pinned FFmpeg bindings still name the pre-split repository.
-[patch."https://github.com/Project-Shinkirou/ShinkiEMU"]
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }
-shinki-emu-ffmpeg = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }

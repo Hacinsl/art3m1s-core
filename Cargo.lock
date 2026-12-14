@@ -1645,7 +1645,7 @@ dependencies = [
 [[package]]
 name = "ffmpeg-sys-next"
 version = "9.0.1"
-source = "git+https://github.com/Project-Shinkirou/rust-ffmpeg-sys?rev=4d990f745d3605142240cb897063af12e20f7c2d#4d990f745d3605142240cb897063af12e20f7c2d"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=9b95cce0a362d1167d360395fa3c23b1a1a9ca63#9b95cce0a362d1167d360395fa3c23b1a1a9ca63"
 dependencies = [
  "bindgen 0.73.2",
  "cc",
@@ -1653,7 +1653,6 @@ dependencies = [
  "num_cpus",
  "pkg-config",
  "shinki-emu-build",
- "shinki-emu-ffmpeg",
  "vcpkg",
 ]
 
@@ -4921,7 +4920,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=58d00070ebe02030de1cde9e3d91abd696201067#58d00070ebe02030de1cde9e3d91abd696201067"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=9b95cce0a362d1167d360395fa3c23b1a1a9ca63#9b95cce0a362d1167d360395fa3c23b1a1a9ca63"
 dependencies = [
  "anyhow",
  "cc",
@@ -4938,15 +4937,6 @@ dependencies = [
  "tempfile",
  "toml",
  "zip",
-]
-
-[[package]]
-name = "shinki-emu-ffmpeg"
-version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=58d00070ebe02030de1cde9e3d91abd696201067#58d00070ebe02030de1cde9e3d91abd696201067"
-dependencies = [
- "anyhow",
- "shinki-emu-build",
 ]
 
 [[package]]
