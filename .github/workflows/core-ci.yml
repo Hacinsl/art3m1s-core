@@ -1,10 +1,9 @@
 name: Artemis native core CI
 
 on:
-  push:
-    branches: [shinki]
   pull_request:
     branches: [shinki]
+    paths-ignore: ['docs/**', '**/*.md', '**/*.rst']
   workflow_dispatch:
     inputs:
       attribution:
@@ -23,6 +22,10 @@ on:
           - aarch64-linux-android
           - x86_64-linux-android
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -34,27 +37,20 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.attribution == ''
     name: Build and close (${{ matrix.target }})
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            runner: windows-2025
-            timeout: 120
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-            timeout: 180
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            timeout: 180
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            timeout: 180
-          - target: aarch64-linux-android
-            runner: ubuntu-24.04
-            timeout: 180
-          - target: x86_64-linux-android
-            runner: ubuntu-24.04
-            timeout: 180
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+            '[{"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "timeout": 180}]' ||
+            '[
+              {"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "timeout": 120},
+              {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "timeout": 180},
+              {"target": "aarch64-apple-darwin", "runner": "macos-15", "timeout": 180},
+              {"target": "x86_64-apple-darwin", "runner": "macos-15-intel", "timeout": 180},
+              {"target": "aarch64-linux-android", "runner": "ubuntu-24.04", "timeout": 180},
+              {"target": "x86_64-linux-android", "runner": "ubuntu-24.04", "timeout": 180}
+            ]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     env:
