@@ -71,7 +71,8 @@ rfvp-host-v2 = ["dep:art3m1s-rfvp"]
 krkr-engine = ["legacy", "dep:art3m1s-krkr", "art3m1s-krkr/native-upstream"]
 siglus-engine = ["legacy", "dep:art3m1s-siglus", "art3m1s-siglus/host-audio", "dep:cpal", "dep:ndk-context"]
 sena-engine = ["dep:art3m1s-sena", "dep:cpal", "dep:ndk-context"]
-ffmpeg = ["legacy", "art3m1s-media/ffmpeg", "art3m1s-siglus?/uci-ffmpeg"]
+ffmpeg = ["artemis-ffmpeg", "art3m1s-siglus?/uci-ffmpeg"]
+artemis-ffmpeg = ["legacy", "art3m1s-media/ffmpeg"]
 game-probes = ["gl-backend"]
 
 [dev-dependencies]
@@ -80,11 +81,9 @@ art3m1s-render = { path = "crates/art3m1s-render", features = ["artemis"] }
 glow = "0.16"
 
 [workspace]
-members = ["crates/shinki-emu-art3m1s-core"]
+exclude = ["crates/shinki-emu-art3m1s-core"]
 
 [patch.crates-io]
-kira = { git = "https://github.com/Project-Shinkirou/kira.git", rev = "d3b2c85160361adcd7c899bfd91c09b31cf7979c" }
-cpal = { git = "https://github.com/Project-Shinkirou/cpal.git", rev = "ecfda841a9140d60bbec1630d47ca91f1a77b8f3" }
 ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/rust-ffmpeg-sys", rev = "4d990f745d3605142240cb897063af12e20f7c2d" }
 mlua-sys = { git = "https://github.com/mlua-rs/mlua", rev = "ff96ed786295cae96f43ef1372bd22be0fbf7866" }
 

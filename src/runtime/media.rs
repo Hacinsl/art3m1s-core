@@ -50,7 +50,7 @@ impl CoreRuntime {
             .collect();
         self.audio.stop_all_sounds();
         self.video.stop_all_videos();
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(feature = "artemis-ffmpeg")]
         self.media_session.stop_all();
         for id in video_layer_ids {
             self.clear_video_layer_texture(&id);
@@ -139,9 +139,9 @@ impl CoreRuntime {
 
     pub(super) fn advance_media_and_enqueue_finish_handlers(&mut self, delta_ms: u64) {
         let host_media = self.host.enabled();
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(feature = "artemis-ffmpeg")]
         let runtime_video = self.media_session.is_enabled();
-        #[cfg(not(feature = "ffmpeg"))]
+        #[cfg(not(feature = "artemis-ffmpeg"))]
         let runtime_video = false;
         self.audio.advance(delta_ms);
         self.refresh_sound_info_snapshot();
@@ -192,7 +192,7 @@ impl CoreRuntime {
             }
         }
 
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(feature = "artemis-ffmpeg")]
         if runtime_video {
             self.media_session.advance(delta_ms, &mut *self.gpu);
             for id in self.media_session.drain_finished() {
@@ -278,13 +278,13 @@ impl CoreRuntime {
         };
         match id {
             Some(layer_id) => {
-                #[cfg(feature = "ffmpeg")]
+                #[cfg(feature = "artemis-ffmpeg")]
                 self.media_session.stop_layer(layer_id);
                 self.video.stop_layer(layer_id);
                 self.clear_video_layer_texture(layer_id);
             }
             None => {
-                #[cfg(feature = "ffmpeg")]
+                #[cfg(feature = "artemis-ffmpeg")]
                 self.media_session.stop_fullscreen();
                 self.video.stop_fullscreen();
             }
@@ -809,7 +809,7 @@ impl CoreRuntime {
                     }
                     None => self.video.play_fullscreen(&config),
                 }
-                #[cfg(feature = "ffmpeg")]
+                #[cfg(feature = "artemis-ffmpeg")]
                 if self.media_session.is_enabled() {
                     let resources = self.resources.clone();
                     let result = match id {

@@ -201,9 +201,9 @@ static API_V1: Art3m1sApiV1 = Art3m1sApiV1 {
     runtime_create: Some(art3m1s_runtime_create),
     runtime_destroy: Some(art3m1s_runtime_destroy),
     runtime_set_resources: Some(art3m1s_runtime_set_resources),
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(feature = "artemis-ffmpeg")]
     runtime_set_runtime_media_enabled: Some(super::art3m1s_runtime_set_runtime_media_enabled_v1),
-    #[cfg(not(feature = "ffmpeg"))]
+    #[cfg(not(feature = "artemis-ffmpeg"))]
     runtime_set_runtime_media_enabled: None,
     runtime_advance_and_present: Some(art3m1s_runtime_advance_and_present),
     runtime_advance_without_render: Some(art3m1s_runtime_advance_without_render),
@@ -361,7 +361,7 @@ mod tests {
         {
             assert_eq!(Some(name), expected.as_str());
             assert_eq!(offset, 16 + index * size_of::<usize>(), "{name}");
-            let available = name != "runtime_set_runtime_media_enabled" || cfg!(feature = "ffmpeg");
+            let available = name != "runtime_set_runtime_media_enabled" || cfg!(feature = "artemis-ffmpeg");
             assert_eq!(present, available, "{name}");
         }
         let end = 16 + slots.len() * size_of::<usize>();

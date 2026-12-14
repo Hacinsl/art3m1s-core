@@ -20,7 +20,7 @@ Android 动态核心通过 `CoreApi.extension("shinki.emu.android_context", 1)` 
 | 原生功能修复 | PF8 路径分隔符、AVIO 释放与所有权、onLoad 等待归属 | 独立 PR #5/#7/#9 均已复现失败前/通过后，等待上游合并 |
 | 产品策略 | 显式 `NativeVulkanHardware` 选择 Discrete/Integrated/Virtual，拒绝 CPU/未知 adapter | 原 `NativeVulkan`/`PlatformDefault`、FFI 映射及默认设备排序保留 |
 | 恢复通知 | 完整成功 load/reset 后生成一次性通知 | 原生 owner 清时钟余量、失效 Host 上下文并增加输出代次；旧 CPU lease 保持有效 |
-| 构建闭合 | fork 根 workspace 增加成员 `crates/shinki-emu-art3m1s-core`，共用根 `Cargo.lock`；可选原作者桥使用精确 revision | 保留真实依赖，不改为相邻 Shinki Family 的另一运行路径 |
+| 构建闭合 | 适配器使用独立 workspace 和 Cargo.lock，隔离 CPAL 0.18 与旧版桥 CPAL 0.15 的 ALSA 绑定。可选原作者桥使用精确 revision | 保留真实依赖，不改为相邻 Shinki Family 的另一运行路径 |
 
 可选桥 pin：`Alphaly2K/rfvp@ec204312e123b4839cec8e69e6237fb0374e5518`、`Alphaly2K/siglus_rs@28917920a3e5eeb9a5fa60eac31400422cd41fe2`。ShinkiEMU 不启用这两条桥；后者实际提供 `art3m1s-host-audio`。FFmpeg 版本声明已恢复 `9.0.0`，解析版本不变。
 
@@ -69,7 +69,7 @@ Manager 的 `HostPointer` 统一管理原生光标可见性，Slint 游戏区域
 
 ## 独立构建
 
-各行用本仓 `Cargo.lock` 构建 `shinki-emu-art3m1s-core` 的独立 ABI v3 动态库，导出 `shinki_emu_query`。不启用默认 features 或可选的 RFVP、KRKR、Siglus adapter；沿用官方原生路径的 Vulkan/Metal features 和本 fork 的 FFmpeg 解码。Rust 由 `rust-toolchain.toml` 固定为 1.99.1；本地需 Python 3.11+、rustup、Git、CMake 和 Ninja。
+各行用适配器目录的 `Cargo.lock` 构建 `shinki-emu-art3m1s-core` 的独立 ABI v3 动态库，导出 `shinki_emu_query`。不启用默认 features 或可选的 RFVP、KRKR、Siglus adapter；沿用官方原生路径的 Vulkan/Metal features 和本 fork 的 FFmpeg 解码。Rust 由 `rust-toolchain.toml` 固定为 1.99.1；本地需 Python 3.11+、rustup、Git、CMake 和 Ninja。
 
 | Rust 目标 | Runner | 原生构建输入 |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ Manager 的 `HostPointer` 统一管理原生光标可见性，Slint 游戏区域
 python .shinki/core-ci.py --target x86_64-pc-windows-msvc --mode standalone --out ../artemis-build-input
 ```
 
-`shinki-emu-abi`、`shinki-emu-sdk`、`shinki-emu-build` 及 FFmpeg 构建辅助固定在 `Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定 `4d990f745d3605142240cb897063af12e20f7c2d` 对旧仓库的引用由根 manifest 重定向到同一 CoreKit revision。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、Kira 0.12.5 生命周期补丁及适配层的 CPAL 0.18.2 均沿用原锁。
+`shinki-emu-abi`、`shinki-emu-sdk`、`shinki-emu-build` 及 FFmpeg 构建辅助固定在 `Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定 `4d990f745d3605142240cb897063af12e20f7c2d` 对旧仓库的引用由适配器 manifest 重定向到同一 CoreKit revision。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、Kira 0.12.5 生命周期补丁及适配层的 CPAL 0.18.2 均沿用原锁。
 
 Linux 通过 `$ORIGIN` 加载同目录 FFmpeg，并用 Cargo 原生报告定位测试时的库，不使用系统 FFmpeg 替代。Android 本地把 `ANDROID_NDK_HOME` 设到对应 NDK；CI 从 SDK 选取或安装该 revision。Rust 链接、C/C++、shaderc、FFmpeg/vcpkg 与 bindgen 都以该 NDK 的 API 28 为准；CoreKit 从同一 NDK 解析运行库和许可。无需 cargo-ndk、Vulkan SDK 或 Android Java/AAR 项目。
 

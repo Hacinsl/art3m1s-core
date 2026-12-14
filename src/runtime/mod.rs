@@ -27,7 +27,7 @@ mod input;
 mod layer_info;
 use crate::magic_path;
 mod media;
-#[cfg(feature = "ffmpeg")]
+#[cfg(feature = "artemis-ffmpeg")]
 mod media_session;
 mod project;
 mod queries;
@@ -86,7 +86,7 @@ pub struct CoreRuntime {
     allow_filesystem_fallback: bool,
     surface_cache: Arc<Mutex<callbacks::SurfaceCache>>,
     query_snapshots: Arc<Mutex<queries::QuerySnapshots>>,
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(feature = "artemis-ffmpeg")]
     media_session: media_session::RuntimeMediaSession,
     interpreter: asb_interpreter::Interpreter,
     input: Arc<Mutex<callbacks::InputSnapshot>>,
@@ -177,13 +177,13 @@ impl CoreRuntime {
         std::mem::take(&mut self.timeline_reset)
     }
 
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(feature = "artemis-ffmpeg")]
     pub fn set_runtime_media_enabled(&mut self, enabled: bool) {
         let _host_scope = self.host.enter();
         self.media_session.set_enabled(enabled);
     }
 
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(feature = "artemis-ffmpeg")]
     pub fn runtime_media_enabled(&self) -> bool {
         self.media_session.is_enabled()
     }
@@ -352,7 +352,7 @@ impl CoreRuntime {
         let compositor = Compositor::new();
         let audio = Box::new(crate::audio::AudioStateBackend::new()) as Box<dyn AudioBackend>;
         let video = Box::new(crate::video::VideoStateBackend::new()) as Box<dyn VideoBackend>;
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(feature = "artemis-ffmpeg")]
         let media_session = media_session::RuntimeMediaSession::new(host.clone());
         let interpreter =
             asb_interpreter::Interpreter::new(asb_interpreter::InterpreterConfig::default());
@@ -384,7 +384,7 @@ impl CoreRuntime {
             allow_filesystem_fallback: false,
             surface_cache: Arc::default(),
             query_snapshots: Arc::default(),
-            #[cfg(feature = "ffmpeg")]
+            #[cfg(feature = "artemis-ffmpeg")]
             media_session,
             interpreter,
             input,

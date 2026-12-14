@@ -927,7 +927,7 @@ pub(crate) unsafe extern "C" fn art3m1s_runtime_set_volume(
 /// host-owned. The switch is explicit so hosts can migrate one media path at a
 /// time without mixing decoder ownership.
 #[cfg(all(
-    feature = "ffmpeg",
+    feature = "artemis-ffmpeg",
     any(
         feature = "gl-backend",
         feature = "metal-backend",

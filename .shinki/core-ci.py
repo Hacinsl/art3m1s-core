@@ -275,7 +275,7 @@ def main():
         subprocess.run(["rustup", "target", "add", target], cwd=ROOT, env=env, check=True)
     env.setdefault("CARGO_TARGET_DIR", str(scratch / "target"))
     env.setdefault("SHINKI_EMU_WORK_ROOT", str(scratch / "native"))
-    flags = ["--locked", "--release", "-p", PACKAGE, "--target", target, "--no-default-features"]
+    flags = ["--manifest-path", str(ADAPTER_MANIFEST), "--locked", "--release", "-p", PACKAGE, "--target", target, "--no-default-features"]
 
     with partial.open("wb") as stream:
         build = subprocess.run(
