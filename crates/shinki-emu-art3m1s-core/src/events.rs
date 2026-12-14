@@ -8,7 +8,7 @@ pub(crate) enum Input {
     Move(f64, f64, FrameIdentity),
     Button(u32, bool, f64, f64, FrameIdentity),
     Wheel(f64),
-    Window(WindowState),
+    Window,
 }
 pub(crate) unsafe fn decode(event: &InputEvent) -> NativeResult<Input> {
     let invalid = || {
@@ -55,7 +55,7 @@ pub(crate) unsafe fn decode(event: &InputEvent) -> NativeResult<Input> {
             {
                 return Err(invalid());
             }
-            Input::Window(event.window)
+            Input::Window
         }
         _ => return Err(invalid()),
     })
@@ -113,7 +113,7 @@ pub(crate) fn apply(
             }
         }
         Input::Wheel(delta_y) => rt.feed_wheel(delta_y),
-        Input::Window(_) => unreachable!("window state is handled by the native scheduler"),
+        Input::Window => unreachable!("window state is handled by the native scheduler"),
     }
     Ok(())
 }

@@ -51,5 +51,4 @@ modifications = "MODIFICATIONS.md"
 [workspace]
 
 [patch.crates-io]
-kira = { git = "https://github.com/Project-Shinkirou/kira.git", rev = "d3b2c85160361adcd7c899bfd91c09b31cf7979c" }
 ffmpeg-sys-next = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "9b95cce0a362d1167d360395fa3c23b1a1a9ca63" }

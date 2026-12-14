@@ -8,7 +8,7 @@ Art3m1s Core 来源于 Alphaly2K/art3m1s-core，采用 MPL-2.0。公开 fork 为
 
 ShinkiEMU C ABI、SDK 与 host-side 构建辅助来自 [Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067](https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit/tree/58d00070ebe02030de1cde9e3d91abd696201067)，采用 MIT OR Apache-2.0。SDK 共享底层来自 [Project-Shinkirou/RoukakuEngine@794891a13f4daae32046871cba5fa4ca3e3b87db](https://github.com/Project-Shinkirou/RoukakuEngine/tree/794891a13f4daae32046871cba5fa4ca3e3b87db)。可选旧版桥使用 crates.io CPAL 0.15.3，独立适配器使用 crates.io CPAL 0.18.2。两者均采用 Apache-2.0。
 
-Kira 0.12.5 来自 [tesselode/kira](https://github.com/tesselode/kira)，采用 MIT OR Apache-2.0；[原 MIT 许可证](https://github.com/Project-Shinkirou/kira/blob/d3b2c85160361adcd7c899bfd91c09b31cf7979c/LICENSE-MIT)与[原 Apache-2.0 许可证](https://github.com/Project-Shinkirou/kira/blob/d3b2c85160361adcd7c899bfd91c09b31cf7979c/LICENSE-APACHE)保留。native-owner 生命周期修复与精确来源记录在 MODIFICATIONS。
+Kira 0.12.5 来自 [crates.io](https://crates.io/crates/kira/0.12.5)，采用 MIT OR Apache-2.0。
 
 TLG 图像解码使用 libtlg-rs 0.2.4，采用 MIT。[许可证](../../LICENSES/libtlg-rs-0.2.4.txt)随核心二进制分发。
 

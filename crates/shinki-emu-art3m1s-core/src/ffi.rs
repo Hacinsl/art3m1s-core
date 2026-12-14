@@ -320,18 +320,8 @@ unsafe extern "C" fn input(
         owner.input(inputs)
     })
 }
-unsafe extern "C" fn control(session: Session, command: u32, error: *mut Error) -> Status {
-    if !matches!(command, CONTROL_PAUSE | CONTROL_RESUME) {
-        return failure(
-            error,
-            UNSUPPORTED,
-            "SHINKI_EMU_ARTEMIS_CONTROL",
-            "unsupported native control",
-        );
-    }
-    boundary(error, || {
-        unsafe { owner(session)? }.pause(command == CONTROL_PAUSE)
-    })
+unsafe extern "C" fn control(_session: Session, _command: u32, error: *mut Error) -> Status {
+    failure(error, UNSUPPORTED, "SHINKI_EMU_ARTEMIS_CONTROL", "unsupported native control")
 }
 unsafe extern "C" fn state(session: Session, out: *mut SessionState, error: *mut Error) -> Status {
     if out.is_null() {

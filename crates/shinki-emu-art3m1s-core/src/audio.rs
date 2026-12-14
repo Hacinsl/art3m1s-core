@@ -63,7 +63,6 @@ pub(crate) enum MixerCommand {
         channel: Channel,
         value: f32,
     },
-    Suspend(bool),
     Shutdown,
 }
 pub(crate) struct SoundFinished {

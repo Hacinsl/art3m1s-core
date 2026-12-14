@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn full_queue_keeps_audio_commands_in_order() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    assert!(tx.try_send(MixerCommand::Suspend(true)).is_ok());
+    assert!(tx.try_send(MixerCommand::StopAll { fade_ms: 1 }).is_ok());
     let (_, finished_rx) = std::sync::mpsc::sync_channel(1);
     let audio = AudioBridge {
         tx,
@@ -16,7 +16,7 @@ fn full_queue_keeps_audio_commands_in_order() {
         let sender = scope.spawn(move || {
             assert!(
                 audio
-                    .send(MixerCommand::Suspend(false))
+                    .send(MixerCommand::StopAll { fade_ms: 2 })
                     .unwrap()
                     .is_continue()
             );
@@ -24,11 +24,11 @@ fn full_queue_keeps_audio_commands_in_order() {
         std::thread::sleep(Duration::from_millis(20));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)),
-            Ok(MixerCommand::Suspend(true))
+            Ok(MixerCommand::StopAll { fade_ms: 1 })
         ));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)),
-            Ok(MixerCommand::Suspend(false))
+            Ok(MixerCommand::StopAll { fade_ms: 2 })
         ));
         sender.join().unwrap();
     });

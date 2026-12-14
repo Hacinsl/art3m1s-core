@@ -30,12 +30,12 @@ Android 动态核心通过 `CoreApi.extension("shinki.emu.android_context", 1)` 
 
 会话专属 native owner 创建、驱动和销毁原 VM、Vulkan/Metal、FFmpeg、资源与存档。上游没有设备 mixer，沿用现有 SDK Symphonia/Kira 解码混音，改由该会话的 Kira CPAL backend 持有真实设备；设备失败直接返回错误，不选 NullAudio。取消独立设置原子状态、唤醒 owner 并失效阻塞的 Host window 服务；关闭等待 owner 和音频 worker，库继续驻留。未支持的原生 UI/media 命令仍明确报错。`bgm`、`se`、`voice` 引用的资源不存在时丢弃该条播放命令，缺失的 `loop_file` 只丢弃循环点；`SHINKI_EMU_ARTEMIS_AUDIO_SOURCE` 保留给真正的读取与设备故障。
 
-Kira 采用 `0.12.5`，以发布来源 `v0.12.5` 为基线，使用重放到该版本的 native-owner 生命周期修复 [Project-Shinkirou/kira@d3b2c85160361adcd7c899bfd91c09b31cf7979c](https://github.com/Project-Shinkirou/kira/commit/d3b2c85160361adcd7c899bfd91c09b31cf7979c)。该补丁新增 `stop_and_join`、可 join 的 stream-manager worker、spawn/panic 错误及生命周期测试；Artemis 的 `audio::mixer::run` 在所有退出路径调用 `manager.backend_mut().stop_and_join()`。Artemis 与 ShinkiEMU workspace 统一使用该 0.12.5 revision，避免 `StaticSoundData` 跨 crate 实例不兼容。
+音频使用 crates.io Kira 0.12.5，退出时由上游 AudioManager 的析构路径释放设备。
 
 
-音频取消使用独立结果：在源读取之间或 SDK 解码中取消时退出播放任务，再停止并 join 设备；不把正常关闭误报为 mixer 容量错误。只识别 SDK 的 `SHINKI_EMU_AUDIO_CANCELLED`，同时发生的真实读取/解码错误仍保留。音频命令发送区分成功入队、取消和队列故障；取消后 native owner 停止派发并走关闭路径，避免音频 worker 先退出时把正常关闭误报为 `SHINKI_EMU_ARTEMIS_AUDIO_QUEUE`。没有取消的队列断开及 join 后的真实 worker 错误仍返回失败。无窗口 Host 拒绝保留具体 `window.title` / `window.pointer` 操作，不跳过原生请求。
+音频取消使用独立结果：在源读取之间或 SDK 解码中取消时退出播放任务，再释放 Kira 音频管理器；不把正常关闭误报为 mixer 容量错误。只识别 SDK 的 `SHINKI_EMU_AUDIO_CANCELLED`，同时发生的真实读取/解码错误仍保留。音频命令发送区分成功入队、取消和队列故障；取消后 native owner 停止派发并走关闭路径，避免音频 worker 先退出时把正常关闭误报为 `SHINKI_EMU_ARTEMIS_AUDIO_QUEUE`。没有取消的队列断开及 join 后的真实 worker 错误仍返回失败。无窗口 Host 拒绝保留具体 `window.title` / `window.pointer` 操作，不跳过原生请求。
 
-上游窗口位只来自 `WINDOW_QUERY_STATE` 的真实结果：bit0 为全屏、bit1 为最小化。首次运行及一批 `WindowState` 通知处理完后查询，不逐 tick 查询，也不把 `focused` 或 `suspended` 转成这些位。Host 必须同时提供有效 `MODE` 和 `MINIMIZED`；无窗口、不支持查询或返回字段不完整时明确报 `window.query_state` 错误。查询在 snapshot 锁外进行，取消结果结束当前任务并正常关闭，不发布缺失状态。原有失焦、挂起和显式暂停策略保持不变。
+上游窗口位只来自 `WINDOW_QUERY_STATE` 的真实结果：bit0 为全屏、bit1 为最小化。首次运行及一批 `WindowState` 通知处理完后查询，不逐 tick 查询，也不把 `focused` 或 `suspended` 转成这些位。Host 必须同时提供有效 `MODE` 和 `MINIMIZED`；无窗口、不支持查询或返回字段不完整时明确报 `window.query_state` 错误。查询在 snapshot 锁外进行，取消结果结束当前任务并正常关闭，不发布缺失状态。窗口事件继续更新宿主状态，适配器不模拟暂停。
 
 读档或重新启动成功后，适配层把新 context epoch 交给 Host。Host 拒绝旧上下文的窗口请求，新上下文继续工作。更换输出代次不会使已交付的 CPU 帧租约失效，也不会改变存档目录或格式。
 
@@ -83,7 +83,7 @@ Manager 的 `HostPointer` 统一管理原生光标可见性，Slint 游戏区域
 python .shinki/core-ci.py --target x86_64-pc-windows-msvc --mode standalone --out ../artemis-build-input
 ```
 
-运行时 ABI、SDK 和适配器构建工具沿用 CoreKit `58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定和原生库准备由 CoreKit `9b95cce0a362d1167d360395fa3c23b1a1a9ca63` 的 ffmpeg-sys-next 9.0.1 提供。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、Kira 0.12.5 生命周期补丁及适配层的 CPAL 0.18.2 均沿用原锁。
+运行时 ABI、SDK 和适配器构建工具沿用 CoreKit `58d00070ebe02030de1cde9e3d91abd696201067`。FFmpeg 绑定和原生库准备由 CoreKit `9b95cce0a362d1167d360395fa3c23b1a1a9ca63` 的 ffmpeg-sys-next 9.0.1 提供。固定 vcpkg manifest 在 Windows/Linux 提供动态 FFmpeg 7.1.2，在 macOS/Android 使用静态 FFmpeg 7.1.2。manifest 未启用独立的 FFmpeg `ass`/libass feature，本适配无需额外安装该库。源码构建的 shaderc、vendored Luau、适配层的 CPAL 0.18.2 沿用原锁。
 
 Linux 通过 `$ORIGIN` 加载同目录 FFmpeg，并用 Cargo 原生报告定位测试时的库，不使用系统 FFmpeg 替代。Android 本地把 `ANDROID_NDK_HOME` 设到对应 NDK；CI 从 SDK 选取或安装该 revision。Rust 链接、C/C++、shaderc、FFmpeg/vcpkg 与 bindgen 都以该 NDK 的 API 28 为准；CoreKit 从同一 NDK 解析运行库和许可。无需 cargo-ndk、Vulkan SDK 或 Android Java/AAR 项目。
 

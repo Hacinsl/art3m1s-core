@@ -127,19 +127,7 @@ pub(super) fn run(
     }
     let mut manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
         .map_err(|e| error::invalid("SHINKI_EMU_ARTEMIS_AUDIO_DEVICE", e.to_string()))?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_manager(&mut manager, rx, state, ready, |_| {})
-    }));
-    // This is the native audio owner, never the device's real-time callback.
-    // Join even when decoding, setup or a mixer command failed or panicked.
-    let shutdown = manager
-        .backend_mut()
-        .stop_and_join()
-        .map_err(|e| error::invalid("SHINKI_EMU_ARTEMIS_AUDIO_SHUTDOWN", e.to_string()));
-    match result {
-        Ok(result) => result.and(shutdown),
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    run_manager(&mut manager, rx, state, ready, |_| {})
 }
 fn run_manager<B: Backend>(
     manager: &mut AudioManager<B>,
@@ -156,7 +144,6 @@ fn run_manager<B: Backend>(
     let mut buses: [TrackHandle; 4] = [add_bus()?, add_bus()?, add_bus()?, add_bus()?];
     let _ = ready.send(true);
     let mut voices: Vec<Voice> = Vec::new();
-    let mut suspended = false;
     loop {
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(());
@@ -167,35 +154,23 @@ fn run_manager<B: Backend>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
         };
         advance(manager.backend_mut());
-        if !suspended {
-            voices.retain(|voice| {
-                if voice.handle.state() != PlaybackState::Stopped {
-                    return true;
-                }
-                if voice.notify {
-                    let _ = state.tx.try_send(SoundFinished {
-                        id: voice.id.clone(),
-                    });
-                }
-                false
-            });
-        }
+        voices.retain(|voice| {
+            if voice.handle.state() != PlaybackState::Stopped {
+                return true;
+            }
+            if voice.notify {
+                let _ = state.tx.try_send(SoundFinished {
+                    id: voice.id.clone(),
+                });
+            }
+            false
+        });
         if let Some(command) = command {
             if state.cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
             match command {
                 MixerCommand::Shutdown => return Ok(()),
-                MixerCommand::Suspend(value) => {
-                    suspended = value;
-                    for track in &mut buses {
-                        if value {
-                            track.pause(tween(0));
-                        } else {
-                            track.resume(tween(0));
-                        }
-                    }
-                }
                 MixerCommand::SetVolume { channel, value } => {
                     buses[bus(channel)].set_volume(db(value), tween(0))
                 }

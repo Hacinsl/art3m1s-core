@@ -1,6 +1,6 @@
 //! Dedicated native owner: original VM/GPU/media/save, autonomous scheduling.
 use crate::{
-    audio::{AudioBridge, MixerCommand},
+    audio::AudioBridge,
     error::{self, NativeError, NativeResult},
     events::{self, Input},
     media, provider,
@@ -65,7 +65,6 @@ pub(crate) struct SessionOwner {
 }
 enum Command {
     Input(Vec<Input>, SyncSender<NativeResult<()>>),
-    Pause(bool, SyncSender<NativeResult<()>>),
 }
 struct OwnerState<'a> {
     shared: &'a Mutex<Snapshot>,
@@ -212,9 +211,6 @@ impl SessionOwner {
     }
     pub(crate) fn input(&self, input: Vec<Input>) -> NativeResult<()> {
         self.request(|reply| Command::Input(input, reply))
-    }
-    pub(crate) fn pause(&self, paused: bool) -> NativeResult<()> {
-        self.request(|reply| Command::Pause(paused, reply))
     }
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -403,7 +399,7 @@ impl Runtime {
         rx: &Receiver<Command>,
         owner: OwnerState<'_>,
         epoch: u64,
-        mut window: WindowState,
+        _window: WindowState,
         platform: Platform,
     ) -> NativeResult<()> {
         let OwnerState {
@@ -411,8 +407,6 @@ impl Runtime {
             stop,
             context,
         } = owner;
-        let mut explicit_pause = false;
-        let mut paused = false;
         let mut last = Instant::now();
         let started = last;
         let mut remainder = 0u128;
@@ -420,52 +414,14 @@ impl Runtime {
         let mut pending = false;
         let mut window_state_dirty = true;
         let mut pool: [Option<Arc<Vec<u8>>>; 3] = [None, None, None];
-        'owner: while !stop.load(Ordering::Acquire) && !platform.cancelled(epoch) {
+        while !stop.load(Ordering::Acquire) && !platform.cancelled(epoch) {
             for command in rx.try_iter() {
                 match command {
-                    Command::Pause(value, reply) => {
-                        explicit_pause = value;
-                        let effective = value || window.suspended != 0 || window.focused == 0;
-                        let result = if effective != paused {
-                            self.audio
-                                .as_ref()
-                                .unwrap()
-                                .send(MixerCommand::Suspend(effective))
-                        } else {
-                            Ok(ControlFlow::Continue(()))
-                        };
-                        let result = match result {
-                            Ok(ControlFlow::Break(())) => {
-                                let _ = reply.send(Err(error::invalid(
-                                    "SHINKI_EMU_ARTEMIS_CANCELLED",
-                                    "session was cancelled",
-                                )));
-                                break 'owner;
-                            }
-                            result => result.map(|_| ()),
-                        };
-                        if result.is_ok() {
-                            if effective != paused {
-                                self.rt.notify_lifecycle(if effective { 1 } else { 2 });
-                            }
-                            paused = effective;
-                            remainder = 0;
-                            last = Instant::now();
-                            shared.lock().state = if paused {
-                                SESSION_PAUSED
-                            } else {
-                                SESSION_RUNNING
-                            };
-                        }
-                        let _ = reply.send(result.clone());
-                        result?;
-                    }
                     Command::Input(inputs, reply) => {
                         let state = shared.lock();
                         let mut result = Ok(());
                         for input in inputs {
-                            if let Input::Window(value) = input {
-                                window = value;
+                            if let Input::Window = input {
                                 window_state_dirty = true;
                             } else if let Err(error) =
                                 events::apply(&self.rt, input, state.info, state.identity)
@@ -495,31 +451,6 @@ impl Runtime {
                 window_state_dirty = false;
                 last = Instant::now();
                 remainder = 0;
-            }
-            let next_pause = explicit_pause || window.suspended != 0 || window.focused == 0;
-            if next_pause != paused {
-                if self
-                    .audio
-                    .as_ref()
-                    .unwrap()
-                    .send(MixerCommand::Suspend(next_pause))?
-                    .is_break()
-                {
-                    break;
-                }
-                self.rt.notify_lifecycle(if next_pause { 1 } else { 2 });
-                paused = next_pause;
-                remainder = 0;
-                last = Instant::now();
-                shared.lock().state = if paused {
-                    SESSION_PAUSED
-                } else {
-                    SESSION_RUNNING
-                };
-            }
-            if paused {
-                std::thread::park_timeout(Duration::from_millis(4));
-                continue;
             }
             let now = Instant::now();
             remainder += now.duration_since(last).as_nanos();
