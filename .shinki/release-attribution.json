@@ -1,6 +1,6 @@
 {
   "adapter_branch": "shinki",
-  "release_sequence": 13,
+  "release_sequence": 14,
   "upstream_identity": {
     "repo": "https://github.com/Alphaly2K/art3m1s-core",
     "ref_kind": "tag",
